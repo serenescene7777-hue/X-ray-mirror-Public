@@ -176,6 +176,15 @@
       </div>
     </section>
 
+    <section id="secPeople">
+      <h2>People &amp; jaw</h2>
+      <div class="rng"><div class="row"><label>Max people tracked</label><output data-for="people"></output></div>
+        <input type="range" data-key="people" min="1" max="4" step="1"></div>
+      <label class="sw"><input type="checkbox" data-key="jaw"><span></span>Jaw follows mouth</label>
+      <div class="rng"><div class="row"><label>Jaw opening range</label><output data-for="jawRange"></output></div>
+        <input type="range" data-key="jawRange" min="8" max="40" step="1"></div>
+    </section>
+
     <section id="secLayers">
       <h2>Anatomical layers</h2>
       <div class="grid2">
@@ -360,7 +369,7 @@ const CONFIG = Object.assign({
   manifestUrl: '',     // optional: e.g. 'assets/bodyparts3d/manifest.json' to auto-load hosted anatomy models
   fovDeg: 50,          // virtual camera FOV; alignment is fov-independent, only perspective feel changes
   faceWidthCm: window.XRAY_PACK?.faceWidthCm || 15.33,   // landmarks 234↔454 on MediaPipe's canonical face (cm)
-  maxHands: 2,
+  maxPeople: 4,         // upper limit for the "Max people tracked" slider (2 hands per person)
 }, window.XRAY_CONFIG || {});
 
 const PACK = window.XRAY_PACK || null;   // real anatomy from x-ray-anatomy-pack.js (optional)
@@ -378,6 +387,7 @@ const DEFAULTS = {
   debug: false, mirror: true, fit: 'cover',
   importLayer: 'auto', importUp: 'z', importFlip: false, useImported: true,
   anatomy: 'real', handModel: 'real', swapHands: false,
+  people: 2, jaw: true, jawRange: 24,
 };
 const STORE_KEY = 'xray-mirror-settings-v1';
 const S = loadSettings();
@@ -400,7 +410,7 @@ const FMT = {
   opacity: v => Math.round(v * 100) + '%', brightness: v => v.toFixed(2) + '×', videoDim: v => Math.round(v * 100) + '%',
   size: v => v.toFixed(2) + '×', width: v => v.toFixed(2) + '×', height: v => v.toFixed(2) + '×', depth: v => v.toFixed(2) + '×',
   offX: v => v.toFixed(1) + ' cm', offY: v => v.toFixed(1) + ' cm', offZ: v => v.toFixed(1) + ' cm',
-  smoothing: v => Math.round(v * 100) + '%', cutHeight: v => (v > 0 ? '+' : '') + v.toFixed(1) + ' cm', lensSize: v => v + ' px',
+  smoothing: v => Math.round(v * 100) + '%', people: v => v + (v === 1 ? ' person' : ' people'), jawRange: v => v + '°', cutHeight: v => (v > 0 ? '+' : '') + v.toFixed(1) + ' cm', lensSize: v => v + ' px',
 };
 
 function syncUI() {
@@ -415,6 +425,7 @@ function syncUI() {
   $('#everything').checked = S.layers.skull && S.layers.brain && S.layers.muscles;
   const headOnly = S.mode === 'hand';
   ['#secFit', '#secCut'].forEach(s => $(s).style.opacity = headOnly ? .4 : 1);
+  $('#secPeople').querySelectorAll('.sw, .rng:last-child').forEach(e => e.style.opacity = headOnly ? .4 : 1);
 }
 
 function setSetting(key, val) {
@@ -511,7 +522,19 @@ const proc = { skull: new THREE.Group(), brain: new THREE.Group(), muscles: new 
 const importRoot = new THREE.Group(); importRoot.matrixAutoUpdate = false; headFit.add(importRoot);
 const imp = { skull: new THREE.Group(), brain: new THREE.Group(), muscles: new THREE.Group() };   // BodyParts3D models
 const real = { skull: new THREE.Group(), brain: new THREE.Group(), muscles: new THREE.Group() };   // BodyParts3D pack
-for (const l in proc) { headFit.add(proc[l]); headFit.add(real[l]); importRoot.add(imp[l]); }
+for (const l in proc) {
+  headFit.add(proc[l]); headFit.add(real[l]); importRoot.add(imp[l]);
+  proc[l].name = 'proc_' + l; real[l].name = 'real_' + l; imp[l].name = 'imp_' + l;   // clones find their copies by name
+}
+importRoot.name = 'importRoot';
+
+/** Move the jaw meshes of a layer group into a pivot at the jaw hinge (line through the condyles). */
+function makeJaw(group, hinge, test) {
+  const pivot = new THREE.Group(); pivot.name = 'jaw'; pivot.position.copy(hinge);
+  pivot.userData = { jawPivot: true, hinge: hinge.toArray() };   // plain array: survives clone()
+  [...group.children].filter(m => m.isMesh && test(m.name)).forEach(m => { group.remove(m); m.position.sub(hinge); pivot.add(m); });
+  group.add(pivot);
+}
 const handRoot = new THREE.Group(); scene.add(handRoot);
 
 // Stage box: same aspect as the camera frame, scaled to cover (or fit) the window.
@@ -791,16 +814,16 @@ function buildSkull(G) {
   addMesh(G, tinted(maxG), MAT.skullPlate, 'Maxilla');
 
   // Teeth: two arches of 14 capsules (wider molars at the back)
-  const teeth = [];
-  for (const [yy, rad, cz2] of [[-5.75, 3.1, 4.3], [-6.55, 2.95, 4.2]]) {
+  for (const [yy, rad, cz2, nm] of [[-5.75, 3.1, 4.3, 'Upper teeth'], [-6.55, 2.95, 4.2, 'Lower teeth']]) {
+    const teeth = [];
     for (let i = 0; i < 14; i++) {
       const a = (-78 + 156 * i / 13) * Math.PI / 180, molar = Math.abs(a) > 0.75;
       const g = new THREE.CapsuleGeometry(0.26, 0.62, 4, 10); g.scale(molar ? 1.6 : 0.95, 1, molar ? 1.3 : 0.7);
       g.rotateY(a); g.translate(rad * Math.sin(a) * (1 + 0.08 * Math.abs(Math.sin(a))), yy, cz2 + rad * Math.cos(a));
       teeth.push(g);
     }
+    addMesh(G, tinted(mergeGeometries(teeth), undefined, true), MAT.skull, nm);
   }
-  addMesh(G, tinted(mergeGeometries(teeth), undefined, true), MAT.skull, 'Teeth');
 
   // Mandible: lower border + alveolar/ramus edge tubes with a plate between, condyles
   const lower = mirrorPts([[-5.9, -1.4, -0.4], [-5.7, -4.0, -0.2], [-5.1, -7.6, 0.4], [-4.0, -8.8, 3.0], [-2.2, -9.6, 5.9], [0, -9.9, 7.2]]);
@@ -925,9 +948,13 @@ const HEAD_LABELS = [
    ===================================================================== */
 // Built-in models were sketched with slightly different proportions; this maps them onto the pack's frame.
 const PROC_OFFSET = new V3(0, 1.0, -1.5), PROC_SCALE = 1.07;
+const PROC_HINGE = new V3(0, -1.3, -0.4);   // built-in model's condyles
+const JAW_GLIDE = new V3(0, -0.5, 1.2);      // condyle travel (cm) per 0.5 rad (~29°) of opening
+const cutPlane = new THREE.Plane();          // person 1's cut-off plane
 // Shapes that are approximations either way (BodyParts3D has no face muscles): labelled in italics.
 const SUPP = /Temporalis|Masseter|Zygomaticus|Buccinator|Orbicularis|Frontalis/;
 let packGeos = [];
+const REAL_HINGE = new V3(0, 0, -1);   // replaced by the condyle midpoint once the pack loads
 if (PACK) {
   try {
     const bin = atob(PACK.data), u8 = new Uint8Array(bin.length);
@@ -941,13 +968,34 @@ if (PACK) {
       g.setIndex(new THREE.BufferAttribute(p.w === 4 ? new Uint32Array(ab, p.io, p.i) : new Uint16Array(ab, p.io, p.i), 1));
       return tinted(g, new THREE.Color(...p.c));
     });
-    const byLayer = { skull: [], brain: [], muscles: [], eyes: [], approx: [] };
-    PACK.parts.forEach((p, i) => byLayer[p.a ? 'approx' : p.l]?.push(packGeos[i]));
-    addMesh(real.skull, mergeGeometries(byLayer.skull), MAT.real, 'BodyParts3D skull');
-    addMesh(real.brain, mergeGeometries(byLayer.brain), MAT.realBrain, 'BodyParts3D brain');
-    addMesh(real.muscles, mergeGeometries(byLayer.muscles), MAT.realMuscle, 'BodyParts3D muscles');
-    addMesh(real.muscles, mergeGeometries(byLayer.eyes), MAT.realEye, 'BodyParts3D eyes');
-    if (byLayer.approx.length) addMesh(real.muscles, mergeGeometries(byLayer.approx), MAT.approx, 'Approximate face muscles');
+    // Parts that move with the lower jaw
+    const JAW_REAL = /^mandible$|lower .* tooth|^tongue$|genioglossus|geniohyoid|^masseter/i;
+    const byLayer = { skull: [], brain: [], muscles: [], eyes: [], approx: [], skullJaw: [], musclesJaw: [], approxJaw: [] };
+    PACK.parts.forEach((p, i) => {
+      const key = p.a ? 'approx' : p.l;
+      byLayer[(JAW_REAL.test(p.n) && byLayer[key + 'Jaw']) ? key + 'Jaw' : key]?.push(packGeos[i]);
+    });
+    const add = (grp, list, mat, name) => { if (list.length) addMesh(grp, mergeGeometries(list), mat, name); };
+    add(real.skull, byLayer.skull, MAT.real, 'BodyParts3D skull');
+    add(real.skull, byLayer.skullJaw, MAT.real, 'BodyParts3D jaw');
+    add(real.brain, byLayer.brain, MAT.realBrain, 'BodyParts3D brain');
+    add(real.muscles, byLayer.muscles, MAT.realMuscle, 'BodyParts3D muscles');
+    add(real.muscles, byLayer.musclesJaw, MAT.realMuscle, 'BodyParts3D jaw muscles');
+    add(real.muscles, byLayer.eyes, MAT.realEye, 'BodyParts3D eyes');
+    add(real.muscles, byLayer.approx, MAT.approx, 'Approximate face muscles');
+    add(real.muscles, byLayer.approxJaw, MAT.approx, 'Approximate jaw muscles');
+    // Hinge = midpoint of the two condyles (highest mandible point on each side)
+    const mi = PACK.parts.findIndex(p => /^mandible$/i.test(p.n));
+    if (mi >= 0) {
+      const pos = packGeos[mi].attributes.position, best = { [-1]: null, [1]: null }, v = new V3();
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i); if (Math.abs(v.x) < 2.5) continue;
+        const sd = Math.sign(v.x); if (!best[sd] || v.y > best[sd].y) best[sd] = v.clone();
+      }
+      if (best[1] && best[-1]) REAL_HINGE.addVectors(best[1], best[-1]).multiplyScalar(0.5);
+    }
+    makeJaw(real.skull, REAL_HINGE, n => /jaw/i.test(n));
+    makeJaw(real.muscles, REAL_HINGE, n => /jaw/i.test(n));
   } catch (e) { console.error('Anatomy pack failed to load', e); }
 }
 
@@ -1101,7 +1149,6 @@ const hands = [new HandRig(), new HandRig()];
    ===================================================================== */
 let faceLm = null, handLm = null, stream = null, tracking = false, demo = false;
 let lastVideoTime = -1;
-const face = { pos: new V3(), quat: new THREE.Quaternion(), tPos: new V3(), tQuat: new THREE.Quaternion(), seen: -1e9, fresh: true, img: null };
 
 async function initTracking() {
   setStatus('Loading tracker…', 'warn');
@@ -1122,8 +1169,8 @@ async function initTracking() {
     .catch(() => { throw new Error("Couldn't download the face/hand tracking models. Check the internet connection, or start the app with the launcher so it can use its bundled copies."); });
   const make = async (Cls, buf, extra, delegate) => Cls.createFromOptions(files, { baseOptions: { modelAssetBuffer: buf, delegate }, runningMode: 'VIDEO', ...extra });
   const both = async (delegate) => Promise.all([
-    make(vision.FaceLandmarker, faceBuf, { numFaces: 1, outputFaceBlendshapes: false }, delegate),
-    make(vision.HandLandmarker, handBuf, { numHands: CONFIG.maxHands }, delegate),
+    make(vision.FaceLandmarker, faceBuf, { numFaces: S.people, outputFaceBlendshapes: true }, delegate),
+    make(vision.HandLandmarker, handBuf, { numHands: S.people * 2 }, delegate),
   ]);
   try { [faceLm, handLm] = await both('GPU'); }
   catch (e) {
@@ -1154,40 +1201,84 @@ async function startCamera(deviceId) {
 const _a = new V3(), _b = new V3(), _c = new V3(), _t = new V3(), _n = new V3(), _m = new THREE.Matrix4();
 
 /**
- * Face pose. Landmarks are in pixel units (x, y, z with z on the x scale).
+ * Face pose → { pos, quat } in camera space. Landmarks are in pixel units (z on the x scale).
  * The 234↔454 face width fixes the scale (cm per pixel) and so the distance.
- * The head frame is built from the face width axis and the forehead→chin axis.
+ * The up axis runs forehead (10) → base of the nose (2): both stay still when the mouth opens,
+ * so opening the jaw doesn't tip the skull. FRAME_FIX turns that into the forehead→chin frame the
+ * anatomy was aligned to (+9.365° about x, measured on MediaPipe's canonical face).
  */
-function solveFace(lm, W, H, f, now) {
+const FRAME_FIX = new THREE.Quaternion().setFromAxisAngle(new V3(1, 0, 0), THREE.MathUtils.degToRad(9.365));
+function solveFace(lm, W, H, f) {
   const pz = i => _t.set(lm[i].x * W, lm[i].y * H, lm[i].z * W);
-  const Lpx = pz(234).clone().distanceTo(pz(454)); if (Lpx < 2) return;
+  const Lpx = pz(234).clone().distanceTo(pz(454)); if (Lpx < 2) return null;
   const s = CONFIG.faceWidthCm / Lpx, D = f * s;
   const P = (i, o) => o.set((lm[i].x * W - W / 2) * s, -(lm[i].y * H - H / 2) * s, -D - lm[i].z * W * s);
-  let A = P(234, _a), B = P(454, _b);
-  const top = P(10, new V3()), chin = P(152, new V3()), nose = P(1, new V3());
+  const A = P(234, _a), B = P(454, _b);
+  const top = P(10, new V3()), noseBase = P(2, new V3()), nose = P(1, new V3());
   const origin = new V3().addVectors(A, B).multiplyScalar(0.5);
-  const x = new V3().subVectors(B, A).normalize(), up = new V3().subVectors(top, chin);
-  let z = new V3().crossVectors(x, up).normalize();
+  const x = new V3().subVectors(B, A).normalize(), up = new V3().subVectors(top, noseBase);
+  const z = new V3().crossVectors(x, up).normalize();
   if (z.dot(_n.subVectors(nose, origin)) < 0) { x.negate(); z.negate(); }   // guard against index-side convention
   const y = new V3().crossVectors(z, x);
-  face.tQuat.setFromRotationMatrix(_m.makeBasis(x, y, z));
-  face.tPos.copy(origin);
-  if (now - face.seen > 500) face.fresh = true;
-  face.seen = now; face.img = lm;
+  const quat = new THREE.Quaternion().setFromRotationMatrix(_m.makeBasis(x, y, z)).multiply(FRAME_FIX);
+  return { pos: origin, quat, img: lm };
+}
+
+/** Give each detected face to the head that was nearest last time (stable identities, no swapping). */
+function assignFaces(dets, now) {
+  ensureHeads(Math.max(1, dets.length));
+  const free = new Set(heads.keys());
+  // closest pairs first
+  const pairs = [];
+  dets.forEach((d, di) => heads.forEach((h, hi) => { if (now - h.seen < 800) pairs.push([d.pos.distanceTo(h.tPos), di, hi]); }));
+  pairs.sort((a, b) => a[0] - b[0]);
+  const done = new Set();
+  for (const [dist, di, hi] of pairs) {
+    if (done.has(di) || !free.has(hi) || dist > 25) continue;
+    applyFace(heads[hi], dets[di], now); done.add(di); free.delete(hi);
+  }
+  dets.forEach((d, di) => {
+    if (done.has(di)) return;
+    const hi = [...free].sort((a, b) => heads[a].seen - heads[b].seen)[0];   // stalest free head
+    if (hi === undefined) return;
+    applyFace(heads[hi], d, now); free.delete(hi);
+  });
+}
+function applyFace(h, d, now) {
+  h.tPos.copy(d.pos); h.tQuat.copy(d.quat); h.img = d.img;
+  if (d.jaw !== undefined) h.jawT = d.jaw;
+  if (now - h.seen > 500) h.fresh = true;
+  h.seen = now;
 }
 
 /**
  * Hand pose. World landmarks (metres) give true hand size; image landmarks
  * give position. Their ratio gives cm-per-pixel, hence depth.
  */
-function solveHand(rig, lm, wl, W, H, f, now) {
+function solveHand(lm, wl, W, H, f) {
   const px = (i, o) => o.set(lm[i].x * W, lm[i].y * H, lm[i].z * W);
   const perim = (get) => { const p0 = get(0, new V3()), p5 = get(5, new V3()), p17 = get(17, new V3()); return p0.distanceTo(p5) + p0.distanceTo(p17) + p5.distanceTo(p17); };
-  const Lpx = perim(px); if (Lpx < 2) return;
+  const Lpx = perim(px); if (Lpx < 2) return null;
   const Lcm = wl ? perim((i, o) => o.set(wl[i].x, wl[i].y, wl[i].z).multiplyScalar(100)) : 24;
   const s = Lcm / Lpx, D = f * s;
-  const pts = lm.map(p => new V3((p.x * W - W / 2) * s, -(p.y * H - H / 2) * s, -D - p.z * W * s));
-  rig.setTarget(pts, now); rig.img = lm;
+  return lm.map(p => new V3((p.x * W - W / 2) * s, -(p.y * H - H / 2) * s, -D - p.z * W * s));
+}
+/** Give each detected hand to the rig whose wrist was nearest last time; new hands take a free rig. */
+function assignHands(dets, now) {
+  while (hands.length < dets.length) hands.push(new HandRig());
+  const free = new Set(hands.keys()), pairs = [], done = new Set();
+  dets.forEach((d, di) => hands.forEach((h, hi) => { if (now - h.seen < 600) pairs.push([d.pts[0].distanceTo(h.T[0]), di, hi]); }));
+  pairs.sort((a, b) => a[0] - b[0]);
+  const give = (h, d) => { h.setTarget(d.pts, now); h.img = d.lm; if (d.side) h.side = d.side; };
+  for (const [dist, di, hi] of pairs) {
+    if (done.has(di) || !free.has(hi) || dist > 15) continue;
+    give(hands[hi], dets[di]); done.add(di); free.delete(hi);
+  }
+  dets.forEach((d, di) => {
+    if (done.has(di)) return;
+    const hi = [...free].sort((a, b) => hands[a].seen - hands[b].seen)[0];
+    if (hi !== undefined) { give(hands[hi], d); free.delete(hi); }
+  });
 }
 
 function detect(now) {
@@ -1196,30 +1287,42 @@ function detect(now) {
   const W = video.videoWidth, H = video.videoHeight, f = focalPx(H);
   if (S.mode === 'head' && faceLm) {
     const r = faceLm.detectForVideo(video, now);
-    if (r.faceLandmarks?.length) solveFace(r.faceLandmarks[0], W, H, f, now);
+    const dets = [];
+    (r.faceLandmarks || []).forEach((lm, i) => {
+      const d = solveFace(lm, W, H, f); if (!d) return;
+      const bs = r.faceBlendshapes?.[i]?.categories?.find(c => c.categoryName === 'jawOpen');
+      if (bs) d.jaw = bs.score;
+      dets.push(d);
+    });
+    if (dets.length) assignFaces(dets, now);
   }
   if (handLm) {
-    const r = handLm.detectForVideo(video, now);
-    const used = new Set();
+    const r = handLm.detectForVideo(video, now), dets = [];
     (r.landmarks || []).forEach((lm, i) => {
+      const pts = solveHand(lm, r.worldLandmarks?.[i], W, H, f); if (!pts) return;
       const side = (r.handedness || r.handednesses)?.[i]?.[0]?.categoryName;
-      let slot = side === 'Left' ? 0 : 1;
-      if (used.has(slot)) slot = 1 - slot;
-      used.add(slot);
-      hands[slot].side = side === 'Left' ? 'L' : 'R';
-      solveHand(hands[slot], lm, r.worldLandmarks?.[i], W, H, f, now);
+      dets.push({ pts, lm, side: side === 'Left' ? 'L' : side === 'Right' ? 'R' : null });
     });
+    if (dets.length) assignHands(dets, now);
   }
 }
 
 // --- Demo / attract mode: synthetic head + waving hand (no camera needed) ---
 const DEMO_HAND = [[0,0],[-2.2,1.4],[-3.6,3.2],[-4.6,5.0],[-5.4,6.4],[-2.0,8.6],[-2.3,12.4],[-2.45,14.6],[-2.55,16.6],
   [0,9.0],[0,13.2],[0,15.7],[0,17.8],[1.9,8.5],[2.1,12.3],[2.25,14.6],[2.35,16.5],[3.6,7.6],[4.1,10.6],[4.4,12.4],[4.6,14.0]].map(([x, y]) => new V3(x, y, 0));
+let demoJaw = null;
 function updateDemo(now) {
   const t = now / 1000;
-  face.tPos.set(0, -1, -62);
-  face.tQuat.setFromEuler(new THREE.Euler(0.12 * Math.sin(t * 0.7), 0.6 * Math.sin(t * 0.45), 0.05 * Math.sin(t * 0.9)));
-  face.seen = now;
+  // One synthetic person per "Max people" (up to 3 in the demo), side by side, chattering their jaws.
+  const n = Math.min(S.people, 3); ensureHeads(n);
+  for (let i = 0; i < n; i++) {
+    const h = heads[i], ph = i * 1.7, xo = (i - (n - 1) / 2) * 21;
+    h.tPos.set(xo, -1 - i * 1.5, -62 - i * 6);
+    h.tQuat.setFromEuler(new THREE.Euler(0.12 * Math.sin(t * 0.7 + ph), 0.6 * Math.sin(t * 0.45 + ph), 0.05 * Math.sin(t * 0.9 + ph)));
+    h.jawT = demoJaw ?? Math.max(0, Math.sin(t * 2.2 + ph * 2)) ** 1.5;   // xray.setDemoJaw(0…1) pins it
+    if (now - h.seen > 500) h.fresh = true;
+    h.seen = now;
+  }
   // Hand: curl fingers in a wave, sweep around
   const pts = DEMO_HAND.map(v => v.clone());
   FINGERS.forEach(([m, p, d, tip], fi) => {
@@ -1277,20 +1380,26 @@ function placeLabel(el, v, centerX, show) {
   el.classList.toggle('left', left);
 }
 
-const _w = new V3(), _dir = new V3(), _toCam = new V3();
-function updateLabels(headVisible) {
+const _w = new V3(), _dir = new V3(), _toCam = new V3(), _jaxis = new V3(1, 0, 0);
+const _jq = new THREE.Quaternion(), _jv = new V3();
+function updateLabels(head) {   // labels go on one person: the nearest
   placed.length = 0;
-  const headCenter = toBox(_w.copy(HEAD_CENTER).applyMatrix4(headFit.matrixWorld)).x;
+  const headVisible = !!head, fit = head?.fit || headFit;
+  const headCenter = toBox(_w.copy(HEAD_CENTER).applyMatrix4(fit.matrixWorld)).x;
   const realHead = useRealHead();
+  const hinge = realHead ? REAL_HINGE : _jv.copy(PROC_HINGE).multiplyScalar(PROC_SCALE).add(PROC_OFFSET);
+  if (head) _jq.setFromAxisAngle(_jaxis, head.jaw);
   for (const d of labelDefs) {
     let show = S.labels && headVisible && S.layers[d.l] && (d.set === 'real') === realHead;
     if (show) {
-      _w.copy(d.pos).applyMatrix4(headFit.matrixWorld);
-      _dir.copy(d.nrm).transformDirection(headFit.matrixWorld);
+      _w.copy(d.pos);
+      if (d.t === 'Mandible') _w.sub(hinge).applyQuaternion(_jq).add(hinge);   // ride along with the jaw
+      _w.applyMatrix4(fit.matrixWorld);
+      _dir.copy(d.nrm).transformDirection(fit.matrixWorld);
       _toCam.copy(_w).negate().normalize();
       if (_dir.dot(_toCam) < -0.15) show = false;                                   // on the far side of the head
       if (S.style === 'solid' && d.l === 'brain' && S.layers.skull) show = false;     // hidden inside an opaque skull
-      const yLocal = headFit.position.y + d.pos.y * headFit.scale.y;
+      const yLocal = fit.position.y + d.pos.y * fit.scale.y;
       if (S.cutMode === 'top' && yLocal < S.cutHeight) show = false;                  // cut away
       if (S.cutMode === 'lower' && yLocal > S.cutHeight) show = false;
       if (show && S.lens && !lensInfo.on) show = false;
@@ -1328,16 +1437,21 @@ function drawOverlay() {
   }
   if (!S.debug) return;
   const now = performance.now();
-  if (face.img && now - face.seen < 500 && S.mode === 'head') {
+  for (const [hi, h] of heads.entries()) {
+    if (!h.root.visible) continue;
     dbg.fillStyle = 'rgba(79,209,255,.85)';
-    for (const p of face.img) dbg.fillRect(p.x * box.w - 1, p.y * box.h - 1, 2, 2);
-    // head frame axes (X red, Y green, Z blue)
-    headRoot.updateMatrixWorld();
-    const o = toBox(_w.set(0, 0, 0).applyMatrix4(headRoot.matrixWorld));
+    if (h.img) for (const p of h.img) dbg.fillRect(p.x * box.w - 1, p.y * box.h - 1, 2, 2);
+    // head frame axes (X red, Y green, Z blue) + person number and jaw value
+    const o = toBox(_w.set(0, 0, 0).applyMatrix4(h.root.matrixWorld));
     [[8, 0, 0, '#ff5a5a'], [0, 8, 0, '#4dff88'], [0, 0, 8, '#5aa0ff']].forEach(([x, y, z, c]) => {
-      const e = toBox(_w.set(x, y, z).applyMatrix4(headRoot.matrixWorld));
+      const e = toBox(_w.set(x, y, z).applyMatrix4(h.root.matrixWorld));
       dbg.strokeStyle = c; dbg.lineWidth = 2; dbg.beginPath(); dbg.moveTo(o.x, o.y); dbg.lineTo(e.x, e.y); dbg.stroke();
     });
+    dbg.save(); dbg.font = '12px ui-monospace, monospace'; dbg.fillStyle = '#fff';
+    if (S.mirror) { dbg.translate(box.w, 0); dbg.scale(-1, 1); }   // canvas is CSS-mirrored: keep text readable
+    const tx = S.mirror ? box.w - o.x : o.x;
+    dbg.fillText(`P${hi + 1} jaw ${Math.round(h.jawT * 100)}%`, tx + 10, o.y - 10);
+    dbg.restore();
   }
   for (const rig of hands) {
     if (!rig.group.visible || !rig.img?.length) continue;
@@ -1440,11 +1554,12 @@ function fitImports(recompute) {
     fitMatrix = new THREE.Matrix4().makeTranslation(T.x, T.y, T.z).multiply(new THREE.Matrix4().makeScale(sc, sc, sc)).multiply(R);
   }
   importRoot.matrix.copy(fitMatrix); importRoot.matrixWorldNeedsUpdate = true;
+  dropExtraHeads();   // other people's heads are re-cloned with the new imports
   updateImportStatus();
 }
 function clearImports() {
   for (const l in imp) { imp[l].children.forEach(m => m.geometry.dispose()); imp[l].clear(); }
-  fitMatrix = null; applySetting('layers'); updateImportStatus();
+  fitMatrix = null; dropExtraHeads(); applySetting('layers'); updateImportStatus();
 }
 function updateImportStatus() {
   const c = Object.fromEntries(Object.keys(imp).map(l => [l, imp[l].children.length])), total = c.skull + c.brain + c.muscles;
@@ -1454,7 +1569,6 @@ function updateImportStatus() {
 /* =====================================================================
    APPLY SETTINGS → scene
    ===================================================================== */
-const cutPlane = new THREE.Plane();
 function applySetting(key) {
   const k = key.split('.')[0];
   if (k === 'style') { U.uStyle.value = STYLE_ID[S.style]; allMaterials.forEach(styleMaterial); }
@@ -1463,19 +1577,24 @@ function applySetting(key) {
   if (k === 'videoDim') video.style.filter = `brightness(${1 - S.videoDim}) saturate(${1 - S.videoDim * 0.7})`;
   if (k === 'mirror') stage.classList.toggle('mirror', S.mirror);
   if (k === 'fit') layout();
-  if (['size', 'width', 'height', 'depth', 'offX', 'offY', 'offZ'].includes(k)) {
-    headFit.scale.set(S.size * S.width, S.size * S.height, S.size * S.depth);
-    headFit.position.set(S.offX, S.offY, S.offZ);
-  }
-  if (k === 'cutMode') headMaterials.forEach(m => { m.clippingPlanes = S.cutMode === 'full' ? null : [cutPlane]; m.needsUpdate = true; });
+  if (['size', 'width', 'height', 'depth', 'offX', 'offY', 'offZ'].includes(k)) heads.forEach(h => {
+    h.fit.scale.set(S.size * S.width, S.size * S.height, S.size * S.depth);
+    h.fit.position.set(S.offX, S.offY, S.offZ);
+  });
+  if (k === 'cutMode') headMaterials.forEach(m => { m.clippingPlanes = S.cutMode === 'full' ? null : [m.userData.cutPlane]; m.needsUpdate = true; });
   if (k === 'layers' || k === 'useImported' || k === 'mode' || k === 'anatomy') {
     const useReal = useRealHead();
-    for (const l in proc) {
+    for (const h of heads) for (const l in proc) {
       const has = S.useImported && imp[l].children.length > 0;
-      real[l].visible = useReal && S.layers[l] && !has;
-      proc[l].visible = S.layers[l] && !has && !useReal;
-      imp[l].visible = S.layers[l] && S.useImported;
+      h.real[l].visible = useReal && S.layers[l] && !has;
+      h.proc[l].visible = S.layers[l] && !has && !useReal;
+      h.imp[l].visible = S.layers[l] && S.useImported;
     }
+  }
+  if (k === 'people') {
+    faceLm?.setOptions({ numFaces: S.people }).catch?.(() => {});
+    handLm?.setOptions({ numHands: S.people * 2 }).catch?.(() => {});
+    heads.forEach((h, i) => { if (i >= S.people) h.seen = -1e9; });
   }
   if (k === 'importUp' || k === 'importFlip') fitImports(true);
   if (k === 'lens' && S.lens) hint(S.mode === 'head' ? 'Lens on — point your index finger at your face' : 'Lens works in Head + hand mode');
@@ -1483,11 +1602,14 @@ function applySetting(key) {
 }
 function applyAll() { ['style', 'opacity', 'brightness', 'videoDim', 'mirror', 'fit', 'size', 'cutMode', 'layers'].forEach(applySetting); }
 
-function updateCutPlane() {
+function updateCutPlane() {   // each person has their own cut plane (their materials point at it)
   if (S.cutMode === 'full') return;
-  const up = new V3(0, 1, 0).applyQuaternion(headRoot.quaternion);
-  const p = new V3(0, S.cutHeight, 0).applyMatrix4(headRoot.matrixWorld);
-  cutPlane.setFromNormalAndCoplanarPoint(S.cutMode === 'top' ? up : up.negate(), p);
+  for (const h of heads) {
+    if (!h.root.visible) continue;
+    const up = new V3(0, 1, 0).applyQuaternion(h.root.quaternion);
+    const p = new V3(0, S.cutHeight, 0).applyMatrix4(h.root.matrixWorld);
+    h.cutPlane.setFromNormalAndCoplanarPoint(S.cutMode === 'top' ? up : up.negate(), p);
+  }
 }
 
 /* =====================================================================
@@ -1495,6 +1617,54 @@ function updateCutPlane() {
    ===================================================================== */
 buildSkull(proc.skull); buildBrain(proc.brain); buildMuscles(proc.muscles);
 for (const l in proc) { proc[l].position.copy(PROC_OFFSET); proc[l].scale.setScalar(PROC_SCALE); }
+const JAW_PROC = /^(Mandible|Mandible plate|Lower teeth|Masseter)$/;
+makeJaw(proc.skull, PROC_HINGE, n => JAW_PROC.test(n));
+makeJaw(proc.muscles, PROC_HINGE, n => JAW_PROC.test(n));
+
+/* ---------------------------------------------------------------------
+   PEOPLE — one head rig per tracked face. Person 1 is the original rig;
+   others are clones that share geometry but get their own materials, so
+   each person can have their own cut-off plane.
+   --------------------------------------------------------------------- */
+const heads = [];
+function headState(root, cutP) {
+  const g = n => root.getObjectByName(n);
+  const h = { root, fit: root.children[0], cutPlane: cutP, mats: [], proc: {}, real: {}, imp: {}, jaws: [],
+    pos: new V3(), quat: new THREE.Quaternion(), tPos: new V3(), tQuat: new THREE.Quaternion(),
+    seen: -1e9, fresh: true, img: null, jawT: 0, jaw: 0 };
+  for (const l of ['skull', 'brain', 'muscles']) { h.proc[l] = g('proc_' + l); h.real[l] = g('real_' + l); h.imp[l] = g('imp_' + l); }
+  root.traverse(o => { if (o.userData.jawPivot) h.jaws.push(o); });
+  return h;
+}
+heads.push(headState(headRoot, cutPlane));
+headMaterials.forEach(m => m.userData.cutPlane = cutPlane);
+function addHead() {
+  const root = headRoot.clone(true); root.visible = false; scene.add(root);
+  const h = headState(root, new THREE.Plane()), map = new Map();
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    let m2 = map.get(o.material);
+    if (!m2) {
+      m2 = o.material.clone();
+      m2.uniforms = { ...o.material.uniforms };          // keep sharing style/opacity/lens uniforms
+      m2.userData.cutPlane = h.cutPlane;
+      m2.clippingPlanes = S.cutMode === 'full' ? null : [h.cutPlane];
+      styleMaterial(m2); allMaterials.push(m2); headMaterials.push(m2); h.mats.push(m2); map.set(o.material, m2);
+    }
+    o.material = m2;
+  });
+  heads.push(h);
+  return h;
+}
+function ensureHeads(n) { while (heads.length < Math.min(n, CONFIG.maxPeople)) addHead(); }
+function dropExtraHeads() {
+  for (const h of heads.splice(1)) {
+    scene.remove(h.root);
+    const gone = new Set(h.mats);
+    for (const list of [allMaterials, headMaterials]) for (let i = list.length - 1; i >= 0; i--) if (gone.has(list[i])) list.splice(i, 1);
+    h.mats.forEach(m => m.dispose());
+  }
+}
 $('#packStatus').textContent = packGeos.length
   ? `${PACK.parts.length} BodyParts3D parts loaded (head, brain, neck muscles, eyes, both hands).`
   : 'Real anatomy pack not found: keep x-ray-anatomy-pack.js in the same folder as this page. Using simplified models.';
@@ -1511,12 +1681,22 @@ function frame(now) {
 
   // Exponential smoothing that is frame-rate independent
   const k = 1 - Math.pow(S.smoothing, dt * 60);
-  const headVisible = S.mode === 'head' && now - face.seen < 500;
-  headRoot.visible = headVisible;
-  if (headVisible) {
-    if (face.fresh) { face.pos.copy(face.tPos); face.quat.copy(face.tQuat); face.fresh = false; }
-    else { face.pos.lerp(face.tPos, k); face.quat.slerp(face.tQuat, k); }
-    headRoot.position.copy(face.pos); headRoot.quaternion.copy(face.quat);
+  const kj = 1 - Math.pow(0.35, dt * 60);                      // jaw follows faster than the head
+  const jawMax = THREE.MathUtils.degToRad(S.jawRange);
+  let primary = null;
+  for (const [i, h] of heads.entries()) {
+    const vis = S.mode === 'head' && i < S.people && now - h.seen < 500;
+    h.root.visible = vis;
+    if (!vis) continue;
+    if (h.fresh) { h.pos.copy(h.tPos); h.quat.copy(h.tQuat); h.fresh = false; }
+    else { h.pos.lerp(h.tPos, k); h.quat.slerp(h.tQuat, k); }
+    h.root.position.copy(h.pos); h.root.quaternion.copy(h.quat);
+    // jawOpen blendshape (≈0 closed … ≈0.8 wide open) → hinge angle
+    const target = S.jaw ? THREE.MathUtils.clamp((h.jawT - 0.04) / 0.7, 0, 1) * jawMax : 0;
+    h.jaw += (target - h.jaw) * kj;
+    // Real jaws hinge AND glide forward/down at the joint as they open; a pure hinge swings the chin back.
+    for (const p of h.jaws) { p.rotation.x = h.jaw; p.position.fromArray(p.userData.hinge).addScaledVector(JAW_GLIDE, h.jaw / 0.5); }
+    if (!primary || h.pos.z > primary.pos.z) primary = h;      // nearest person gets the labels
   }
   for (const rig of hands) {
     rig.group.visible = S.layers.hand && now - rig.seen < 400;
@@ -1525,11 +1705,11 @@ function frame(now) {
   scene.updateMatrixWorld();
   updateCutPlane(); updateLens();
   renderer.render(scene, camera);
-  updateLabels(headVisible); drawOverlay();
+  updateLabels(primary); drawOverlay();
 
   if (tracking || demo) {
-    const nh = hands.filter(h => h.group.visible).length;
-    setStatus(`${demo ? 'Demo' : 'Live'} · ${fps} fps · ${S.mode === 'head' ? (headVisible ? 'face ✓' : 'no face') + ' · ' : ''}${nh} hand${nh === 1 ? '' : 's'}`, demo ? 'warn' : 'ok');
+    const nh = hands.filter(h => h.group.visible).length, nf = heads.filter(h => h.root.visible).length;
+    setStatus(`${demo ? 'Demo' : 'Live'} · ${fps} fps · ${S.mode === 'head' ? `${nf} face${nf === 1 ? '' : 's'} · ` : ''}${nh} hand${nh === 1 ? '' : 's'}`, demo ? 'warn' : 'ok');
   }
 }
 
@@ -1565,7 +1745,7 @@ if (/demo/.test(location.hash)) startDemo();
 togglePanel(innerWidth >= 700);
 loadManifest();
 requestAnimationFrame(frame);
-window.xray = { S, CONFIG, scene, camera, renderer, proc, imp, hands, startDemo };   // handy for console tinkering
+window.xray = { S, CONFIG, scene, camera, renderer, proc, imp, hands, heads, startDemo, setDemoJaw: v => { demoJaw = v; } };   // handy for console tinkering
 </script>
 </body>
 </html>
