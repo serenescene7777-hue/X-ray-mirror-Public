@@ -100,6 +100,17 @@
   .card .priv{font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
   #wwErr{color:#ffb2a8;font-size:12px;min-height:1em}
 
+  /* sensory-friendly session UI */
+  #ring{position:fixed;right:18px;bottom:18px;width:54px;height:54px;z-index:6;display:none;opacity:.55}
+  #ring circle{fill:none;stroke-width:5}
+  #overlay{position:fixed;inset:0;z-index:15;display:flex;align-items:center;justify-content:center;flex-direction:column;
+    background:radial-gradient(ellipse at 50% 45%, rgba(210,228,245,.96), rgba(150,180,215,.97));color:#26405e;
+    opacity:0;pointer-events:none;transition:opacity 8s ease}
+  #overlay.show{opacity:1}
+  #overlay.paused{background:rgba(6,10,16,.78);color:#cfe2f3;transition:opacity 2.5s ease}
+  #overlay .big{font-size:clamp(40px,8vw,110px);font-weight:700;letter-spacing:.01em}
+  #overlay .small{font-size:clamp(18px,2.6vw,34px);margin-top:10px;opacity:.85}
+
   /* calibration */
   #calib{position:fixed;inset:0;z-index:30;background:#000;display:none}
   #calib.show{display:block}
@@ -115,6 +126,8 @@
 <video id="video" playsinline muted></video>
 <canvas id="pip" width="192" height="108" title="What the camera detects: red = person, cyan = movement"></canvas>
 
+<svg id="ring" viewBox="0 0 54 54" aria-hidden="true"><circle cx="27" cy="27" r="22" stroke="rgba(255,255,255,.15)"/><circle id="ringArc" cx="27" cy="27" r="22" stroke="#9fd8ff" stroke-linecap="round" transform="rotate(-90 27 27)" stroke-dasharray="138.2" stroke-dashoffset="0"/></svg>
+<div id="overlay" aria-live="polite"><div class="big" id="ovBig">All done!</div><div class="small" id="ovSmall">Thank you for playing ❄</div></div>
 <div id="fab"><button class="btn" id="openPanel" title="Show controls (H)">☰ Controls</button></div>
 
 <aside id="panel">
@@ -131,6 +144,28 @@
       <select data-key="cycle">
         <option value="0">Off</option><option value="1">Every minute</option><option value="3">Every 3 minutes</option><option value="10">Every 10 minutes</option>
       </select>
+    </section>
+
+    <section id="secCalm">
+      <h2>Sensory-friendly (ARC) mode</h2>
+      <label class="sw"><input type="checkbox" data-key="calm.on"><span></span><b>Sensory-friendly mode</b></label>
+      <p class="note">No flashing (light changes are slowed everywhere, so scenes fade instead of cutting), softer quieter sounds, slower twinkles.</p>
+      <label class="sw"><input type="checkbox" data-key="calm.easy"><span></span>Small movements count (seated / limited movement)</label>
+      <label class="sw"><input type="checkbox" data-key="calm.seated"><span></span>Lights at seated height</label>
+      <div class="rng"><div class="row"><label>Maximum brightness</label><output data-for="bright"></output></div>
+        <input type="range" data-key="bright" min="0.3" max="1" step="0.01"></div>
+      <div class="field">Session length</div>
+      <select data-key="calm.session">
+        <option value="0">No time limit</option><option value="5">5 minutes</option><option value="10">10 minutes</option>
+        <option value="15">15 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option>
+      </select>
+      <label class="sw"><input type="checkbox" data-key="calm.ring"><span></span>Show time-left ring</label>
+      <div class="btns">
+        <button class="btn primary" id="sessStart" title="Enter">Start session</button>
+        <button class="btn" id="sessPause" title="Space">Pause</button>
+        <button class="btn" id="sessEnd">End now</button>
+      </div>
+      <p class="note">At the end, the screen gently fills with soft snow and says "All done!". <kbd>Enter</kbd> starts a new session, <kbd>Space</kbd> pauses.</p>
     </section>
 
     <section data-scene-only="frost">
@@ -216,7 +251,8 @@
       <h2>Show</h2>
       <div class="btns"><button class="btn primary" id="projBtn">Projector mode</button><button class="btn" id="resetAll">Reset settings</button></div>
       <p class="note">Projector mode goes fullscreen and hides everything. Press <kbd>H</kbd> for controls, <kbd>Esc</kbd> to leave fullscreen.</p>
-      <p class="note"><kbd>1</kbd>–<kbd>5</kbd> scenes · <kbd>C</kbd> calibrate · <kbd>B</kbd> re-learn · <kbd>P</kbd> detection view · <kbd>F</kbd> fullscreen</p>
+      <p class="note"><kbd>1</kbd>–<kbd>5</kbd> scenes · <kbd>C</kbd> calibrate · <kbd>B</kbd> re-learn · <kbd>P</kbd> detection view · <kbd>F</kbd> fullscreen · <kbd>Space</kbd> pause · <kbd>Enter</kbd> new session</p>
+      <p class="note">Kiosk links: add <kbd>#arc</kbd> to the address to open in sensory-friendly mode (e.g. <kbd>#arc-snow</kbd>).</p>
     </section>
   </div>
 </aside>
@@ -280,6 +316,8 @@ const DEFAULTS = {
   lights: { rows: 5, perRow: 22, palette: 'classic' },
   pond:   { fish: 10, heal: 1.4, stomp: 0.55 },
   snow:   { refill: 0.25, flakes: true },
+  bright: 1,                                            // overall brightness cap
+  calm:   { on: false, easy: true, seated: true, session: '10', ring: true },
 };
 const STORE = 'winter-wonder-settings-v1';
 const S = (() => {
@@ -297,7 +335,7 @@ const FMT = {
   sensitivity: v => Math.round(v * 100) + '%', volume: v => Math.round(v * 100) + '%',
   'frost.refreeze': v => v.toFixed(2) + '×', 'aurora.trail': v => Math.round(v * 100) + '%', 'aurora.gain': v => v.toFixed(2) + '×',
   'lights.rows': v => v, 'lights.perRow': v => v, 'pond.fish': v => v, 'pond.heal': v => v.toFixed(2) + '×',
-  'pond.stomp': v => Math.round(v * 100) + '%', 'snow.refill': v => v.toFixed(2) + '×',
+  'pond.stomp': v => Math.round(v * 100) + '%', 'snow.refill': v => v.toFixed(2) + '×', bright: v => Math.round(v * 100) + '%',
 };
 
 function syncUI() {
@@ -327,6 +365,7 @@ function bindUI() {
   $('#calibrate').onclick = openCalib;
   $('#pickBg').onclick = () => $('#bgFile').click();
   $('#bgFile').onchange = e => { const f = e.target.files[0]; if (f) loadBgImage(f); e.target.value = ''; };
+  $('#sessStart').onclick = startSession; $('#sessPause').onclick = () => togglePause(); $('#sessEnd').onclick = () => endSession(true);
   $('#camSelect').onchange = e => startCamera(e.target.value).catch(err => hint(err.message, 4000));
   addEventListener('keydown', e => {
     if (e.target.matches('input,select,textarea') || $('#calib').classList.contains('show')) return;
@@ -337,6 +376,8 @@ function bindUI() {
     else if (k === 'b') relearn();
     else if (k === 'p') setSetting('pip', !S.pip);
     else if (k >= '1' && k <= String(SCENE_LIST.length)) switchScene(SCENE_LIST[+k - 1].id);
+    else if (e.key === ' ') { e.preventDefault(); togglePause(); }
+    else if (e.key === 'Enter') startSession();
   });
   // hide the cursor after 2 s without movement (projector use)
   let cursorT; addEventListener('pointermove', () => { document.body.classList.remove('hidecursor'); clearTimeout(cursorT); cursorT = setTimeout(() => document.body.classList.add('hidecursor'), 2000); });
@@ -368,6 +409,7 @@ const maskData = new Uint8Array(IW * IH * 4);
 const maskTex = new THREE.DataTexture(maskData, IW, IH, THREE.RGBAFormat);   // row 0 = top of the camera image
 maskTex.magFilter = maskTex.minFilter = THREE.LinearFilter; maskTex.needsUpdate = true;
 let bgReady = false, stream = null, live = false, demo = false, haveFrame = false;
+const calmOn = () => !!S.calm.on, easy = () => calmOn() && S.calm.easy;
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 function relearn() { bgReady = false; hint('Learning the empty scene…'); }
 
@@ -377,7 +419,7 @@ function processInput(dt, t) {
   else return;
   haveFrame = true;
   const px = ictx.getImageData(0, 0, IW, IH).data;
-  const thr = 8 + (1 - S.sensitivity) * 52;            // grey-level difference that counts as "someone"
+  const thr = (8 + (1 - S.sensitivity) * 52) * (easy() ? 0.7 : 1);   // grey-level difference that counts as "someone"
   const adapt = 1 - Math.pow(1 - 0.015, dt * 60);       // empty-scene model slowly follows lighting changes
   const hold = Math.pow(0.55, dt * 60);
   for (let i = 0, j = 0; i < IW * IH; i++, j += 4) {
@@ -499,11 +541,12 @@ class PingPong {
 }
 const CU = {   // uniforms shared by every shader
   uMask: { value: maskTex }, uHom: { value: new THREE.Matrix3() }, uMirror: { value: 1 }, uFlipY: { value: 0 },
-  uTime: { value: 0 }, uAspect: { value: 16 / 9 }, uTexel: { value: new THREE.Vector2(1 / SW, 1 / SH) }, uDt: { value: 1 / 60 },
+  uTime: { value: 0 }, uCalm: { value: 0 }, uAspect: { value: 16 / 9 }, uTexel: { value: new THREE.Vector2(1 / SW, 1 / SH) }, uDt: { value: 1 / 60 },
 };
 const VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 const GLSL = /* glsl */`
-  uniform sampler2D uMask; uniform mat3 uHom; uniform float uMirror, uFlipY, uTime, uAspect, uDt; uniform vec2 uTexel;
+  uniform sampler2D uMask; uniform mat3 uHom; uniform float uMirror, uFlipY, uTime, uAspect, uDt, uCalm; uniform vec2 uTexel;
+  float twk(){ return mix(4.0, 0.8, uCalm); }   // twinkle speed: slower in sensory-friendly mode
   varying vec2 vUv;
   float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -540,22 +583,23 @@ function audioInit() {
       const comp = actx.createDynamicsCompressor(); master = actx.createGain();
       master.connect(comp).connect(actx.destination);
     }
-    actx.resume(); master.gain.value = S.volume;
+    actx.resume(); master.gain.value = S.volume * (S.calm.on ? 0.5 : 1);
   } catch (e) {}
 }
 function canPlay() {
   if (!S.sound || !actx) return false;
   const now = performance.now(); noteTimes = noteTimes.filter(t => now - t < 250);
-  if (noteTimes.length >= 6) return false;   // at most ~24 notes a second, so crowds don't get noisy
+  if (noteTimes.length >= (calmOn() ? 3 : 6)) return false;   // caps notes per second so crowds don't get noisy (lower in calm mode)
   noteTimes.push(now); return true;
 }
 function bell(freq, vel = 0.5) {
   if (!canPlay()) return;
-  const t = actx.currentTime;
-  [[1, 0.5, 2.2], [2.0, 0.22, 1.3], [2.76, 0.14, 0.9], [5.4, 0.06, 0.5]].forEach(([m, a, len]) => {
+  const t = actx.currentTime, calm = calmOn(), attack = calm ? 0.04 : 0.006;
+  const partials = calm ? [[1, 0.5, 2.6], [2.0, 0.15, 1.4]] : [[1, 0.5, 2.2], [2.0, 0.22, 1.3], [2.76, 0.14, 0.9], [5.4, 0.06, 0.5]];
+  partials.forEach(([m, a, len]) => {
     const o = actx.createOscillator(), g = actx.createGain();
     o.type = 'sine'; o.frequency.value = freq * m;
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(a * vel, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(a * vel, t + attack); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
     o.connect(g).connect(master); o.start(t); o.stop(t + len + 0.05);
   });
 }
@@ -586,18 +630,18 @@ SCENES.frost = (() => {
   const bgTex = { value: null }, bgMode = { value: 0 }, bgScale = { value: new THREE.Vector2(1, 1) }, bgMirror = { value: 0 };
   let imageTex = null, videoTex = null;
   const sim = mat(`
-    uniform sampler2D uPrev; uniform float uRefreeze;
+    uniform sampler2D uPrev; uniform float uRefreeze, uWipe;
     void main(){
       float c = texture2D(uPrev, vUv).r;
       float n = (texture2D(uPrev, vUv + vec2(uTexel.x, 0.0)).r + texture2D(uPrev, vUv - vec2(uTexel.x, 0.0)).r
                + texture2D(uPrev, vUv + vec2(0.0, uTexel.y)).r + texture2D(uPrev, vUv - vec2(0.0, uTexel.y)).r) * 0.25;
       c = mix(c, n, 0.2);
-      c += maskAt(vUv).x * uDt * 6.0;                                   // bodies wipe the glass
+      c += maskAt(vUv).x * uDt * uWipe;                                 // bodies wipe the glass
       float above = texture2D(uPrev, vUv + vec2(0.0, uTexel.y * 1.5)).r;  // melt-water runs down a few streaks
       if (hash(vec2(floor(vUv.x * 170.0), 3.0)) > 0.92) c = max(c, above - uDt * 0.35);
       c -= uRefreeze * uDt * (0.25 + 0.9 * fbm(vUv * vec2(9.0, 5.0) + 3.0));   // frost creeps back, patchily
       gl_FragColor = vec4(clamp(c, 0.0, 1.0), 0.0, 0.0, 1.0);
-    }`, { uPrev: { value: null }, uRefreeze: { value: 0.35 } });
+    }`, { uPrev: { value: null }, uRefreeze: { value: 0.35 }, uWipe: { value: 6 } });
   const view = mat(`
     uniform sampler2D uClear, uBgTex; uniform float uBgMode, uFrame, uBgMirror; uniform vec4 uLights[${N}]; uniform vec2 uBgScale;
     vec3 bokeh(vec2 uv, float blur){
@@ -627,7 +671,7 @@ SCENES.frost = (() => {
       vec3 sharp = backdrop(vUv, 0.08), soft = backdrop(vUv, 1.0);
       vec3 frostCol = soft * 0.5 + vec3(0.78, 0.87, 0.96) * (0.16 + 0.6 * ridge + 0.14 * grain);
       vec2 sc = floor(p * 230.0);
-      float sp = step(0.994, hash(sc)) * (0.5 + 0.5 * sin(uTime * 4.0 + hash(sc + 1.0) * 40.0)) * frost;
+      float sp = step(0.994, hash(sc)) * (0.5 + 0.5 * sin(uTime * twk() + hash(sc + 1.0) * 40.0)) * frost * (1.0 - 0.5 * uCalm);
       vec3 col = mix(sharp, frostCol, frost) + sp * 0.9;
       float rim = smoothstep(0.06, 0.22, clear) * (1.0 - smoothstep(0.22, 0.5, clear));
       col += rim * vec3(0.22, 0.3, 0.38) * (0.6 + 0.4 * noise(p * 30.0));          // wet edge where frost melts
@@ -650,7 +694,7 @@ SCENES.frost = (() => {
     update(dt) {
       for (const L of lights) { L.x += L.vx * dt; if (L.x < -0.1) L.x = 1.1; if (L.x > 1.1) L.x = -0.1; }
       lights.forEach((L, i) => uLights.value[i].set(L.x, L.y, L.r * (0.9 + 0.1 * Math.sin(CU.uTime.value * 1.5 + L.ph)), L.h));
-      sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uRefreeze.value = S.frost.refreeze;
+      sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uRefreeze.value = S.frost.refreeze; sim.uniforms.uWipe.value = easy() ? 10 : 6;
       pass(sim, pp.b); pp.swap();
       // backdrop source
       if (S.frost.bg === 'camera' && live) {
@@ -659,7 +703,7 @@ SCENES.frost = (() => {
       } else if (S.frost.bg === 'image' && imageTex) { bgTex.value = imageTex; bgMode.value = 1; bgMirror.value = 0; }
       else bgMode.value = 0;
     },
-    render() { view.uniforms.uClear.value = pp.a.texture; view.uniforms.uFrame.value = S.frost.frame ? 1 : 0; pass(view); },
+    render(target) { view.uniforms.uClear.value = pp.a.texture; view.uniforms.uFrame.value = S.frost.frame ? 1 : 0; pass(view, target); },
   };
 })();
 
@@ -667,21 +711,21 @@ SCENES.frost = (() => {
 SCENES.aurora = (() => {
   const pp = new PingPong();
   const sim = mat(`
-    uniform sampler2D uPrev; uniform float uTrail;
+    uniform sampler2D uPrev; uniform float uTrail, uMoveGain;
     void main(){
       vec2 flow = vec2((noise(vUv * 4.0 + uTime * 0.2) - 0.5) * 0.004, 0.0032) * uDt * 60.0;   // trails rise and sway
       float t = texture2D(uPrev, vUv - flow).r * pow(mix(0.95, 0.996, uTrail), uDt * 60.0);
       vec2 m = maskAt(vUv);
-      t += (m.y * 0.16 + m.x * 0.006) * uDt * 60.0;
+      t += (m.y * 0.16 * uMoveGain + m.x * 0.006) * uDt * 60.0;
       gl_FragColor = vec4(min(t, 1.6), 0.0, 0.0, 1.0);
-    }`, { uPrev: { value: null }, uTrail: { value: 0.65 } });
+    }`, { uPrev: { value: null }, uTrail: { value: 0.65 }, uMoveGain: { value: 1 } });
   const view = mat(`
     uniform sampler2D uTrailTex; uniform float uSil, uGain;
     void main(){
       vec2 p = vUv * vec2(uAspect, 1.0);
       vec3 col = mix(vec3(0.0, 0.01, 0.03), vec3(0.01, 0.04, 0.1), vUv.y);
       vec2 sg = floor(p * 130.0);
-      col += step(0.996, hash(sg)) * (0.55 + 0.45 * sin(uTime * 3.0 + hash(sg + 1.0) * 40.0)) * vec3(0.85, 0.9, 1.0) * smoothstep(0.25, 0.7, vUv.y);
+      col += step(0.996, hash(sg)) * (0.55 + 0.45 * sin(uTime * twk() * 0.75 + hash(sg + 1.0) * 40.0)) * vec3(0.85, 0.9, 1.0) * smoothstep(0.25, 0.7, vUv.y);
       float x = p.x;
       float cy = 0.64 + 0.12 * fbm(vec2(x * 1.2 + uTime * 0.03, uTime * 0.05));
       float band = exp(-pow((vUv.y - cy) / 0.17, 2.0));
@@ -702,8 +746,8 @@ SCENES.aurora = (() => {
     }`, { uTrailTex: { value: null }, uSil: { value: 1 }, uGain: { value: 1 } });
   return {
     init() { pp.clear(0); },
-    update() { sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uTrail.value = S.aurora.trail; pass(sim, pp.b); pp.swap(); },
-    render() { view.uniforms.uTrailTex.value = pp.a.texture; view.uniforms.uSil.value = S.aurora.silhouettes ? 1 : 0; view.uniforms.uGain.value = S.aurora.gain; pass(view); },
+    update() { sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uTrail.value = S.aurora.trail; sim.uniforms.uMoveGain.value = easy() ? 1.35 : 1; pass(sim, pp.b); pp.swap(); },
+    render(target) { view.uniforms.uTrailTex.value = pp.a.texture; view.uniforms.uSil.value = S.aurora.silhouettes ? 1 : 0; view.uniforms.uGain.value = S.aurora.gain * (calmOn() ? 0.7 : 1); pass(view, target); },
   };
 })();
 
@@ -740,7 +784,8 @@ SCENES.lights = (() => {
     const rows = S.lights.rows, per = S.lights.perRow, pal = PALETTES[S.lights.palette] || PALETTES.classic;
     bulbs = [];
     for (let r = 0; r < rows; r++) {
-      const y0 = rows === 1 ? 0.6 : 0.86 - r * (0.66 / (rows - 1)), sag = 0.05 + 0.02 * (r % 2);
+      const top = calmOn() && S.calm.seated ? 0.6 : 0.86, span = calmOn() && S.calm.seated ? 0.42 : 0.66;   // seated: within reach from a chair
+      const y0 = rows === 1 ? top - span / 2 : top - r * (span / (rows - 1)), sag = 0.05 + 0.02 * (r % 2);
       const yAt = x => y0 - sag * (1 - (2 * x - 1) ** 2);
       const pts = []; for (let i = 0; i <= 60; i++) { const x = i / 60; pts.push(new THREE.Vector3(x * 2 - 1, yAt(x) * 2 - 1, 0)); }
       const w = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), wireMat); wires.push(w); scene.add(w);
@@ -769,12 +814,12 @@ SCENES.lights = (() => {
         let m = 0, p = 0;
         for (const [ox, oy] of [[0, 0], [d, 0], [-d, 0], [0, d], [0, -d]]) { m = Math.max(m, sampleCPU(motion, u + ox, v + oy)); p = Math.max(p, sampleCPU(presence, u + ox, v + oy)); }
         if (p > 0.3) anyone = true;
-        if (m > 0.4 && b.cool <= 0) {
-          b.e = 1; b.cool = 0.35;
+        if (m > (easy() ? 0.22 : 0.4) && b.cool <= 0) {
+          b.e = 1; b.cool = calmOn() ? 0.6 : 0.35;
           const deg = Math.floor(b.col / S.lights.perRow * 12) + (rows - 1 - b.row) * 2;   // left→right rises, higher strands higher
           bell(196 * Math.pow(2, (SCALE[deg % 5] + 12 * Math.floor(deg / 5)) / 12), 0.35 + 0.3 * m);
         }
-        b.e = Math.max(b.e * decay, p * 0.25);
+        b.e = Math.max(b.e * (calmOn() ? Math.pow(decay, 0.5) : decay), p * 0.25);   // calm: bulbs fade out more slowly
         aE[i] = b.e;
       });
       // idle sparkle so the strands look alive with nobody around
@@ -783,7 +828,7 @@ SCENES.lights = (() => {
       geo.attributes.aE.needsUpdate = true;
       ptMat.uniforms.uSize.value = renderer.domElement.height * 0.07;
     },
-    render() { pass(bgMat); renderer.setRenderTarget(null); renderer.render(scene, ocam); },
+    render(target) { pass(bgMat, target); renderer.setRenderTarget(target); renderer.render(scene, ocam); },
   };
 })();
 
@@ -838,8 +883,9 @@ SCENES.pond = (() => {
   }
   function crackAt(u, v, power) {   // u,v in output image coords (v down)
     const x0 = u * CW, y0 = v * CH;
-    cctx.save(); cctx.strokeStyle = '#fff'; cctx.lineCap = 'round'; cctx.shadowColor = 'rgba(200,235,255,.9)'; cctx.shadowBlur = 6;
-    const branches = 5 + ((Math.random() * 4) | 0);
+    const gentle = calmOn();
+    cctx.save(); cctx.strokeStyle = gentle ? 'rgba(255,255,255,.7)' : '#fff'; cctx.lineCap = 'round'; cctx.shadowColor = 'rgba(200,235,255,.9)'; cctx.shadowBlur = gentle ? 3 : 6;
+    const branches = (gentle ? 4 : 5) + ((Math.random() * (gentle ? 2 : 4)) | 0);
     const walk = (x, y, ang, len, width, depth) => {
       cctx.lineWidth = width; cctx.beginPath(); cctx.moveTo(x, y);
       for (let s = 0; s < len; s++) {
@@ -849,10 +895,10 @@ SCENES.pond = (() => {
       }
       cctx.stroke();
     };
-    for (let b = 0; b < branches; b++) walk(x0, y0, (b / branches) * Math.PI * 2 + Math.random() * 0.5, (6 + Math.random() * 8) * power, 2.6, 0);
+    for (let b = 0; b < branches; b++) walk(x0, y0, (b / branches) * Math.PI * 2 + Math.random() * 0.5, (6 + Math.random() * 8) * power * (gentle ? 0.7 : 1), gentle ? 1.6 : 2.6, 0);
     cctx.lineWidth = 1.4; cctx.beginPath(); cctx.arc(x0, y0, 10 + Math.random() * 8, 0, Math.PI * 2); cctx.stroke();
     cctx.restore(); crackTex.needsUpdate = true;
-    crackSound(Math.min(1, power));
+    if (gentle) bell(660 + Math.random() * 200, 0.12); else crackSound(Math.min(1, power));   // calm: a soft "tink" instead of a crack
   }
   return {
     init() { cctx.clearRect(0, 0, CW, CH); crackTex.needsUpdate = true; spawn(S.pond.fish); },
@@ -863,16 +909,17 @@ SCENES.pond = (() => {
       cctx.fillRect(0, 0, CW, CH); cctx.globalCompositeOperation = 'source-over'; crackTex.needsUpdate = true;
       // stomps: a burst of motion where things were calm → crack
       // A stomp = a sudden burst of movement over a foot-sized patch (several neighbouring cells), where it was calm.
-      const now = performance.now(), thr = S.pond.stomp;
+      const now = performance.now(), thr = easy() ? Math.min(S.pond.stomp, 0.3) : S.pond.stomp;
+      const needBurst = easy() ? 3 : 6, gap = calmOn() ? 1500 : 900;
       let best = -1, bestScore = 0;
       for (let i = 0; i < GW * GH; i++) cool[i] = Math.max(0, cool[i] - dt);
       for (let gy = 1; gy < GH - 1; gy++) for (let gx = 1; gx < GW - 1; gx++) {
         const i = gy * GW + gx; if (cool[i] > 0) continue;
         let burst = 0;
         for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) { const j = i + y * GW + x; if (gridM[j] > thr + 0.15 && gridMslow[j] < thr * 0.5) burst++; }
-        if (burst >= 6 && burst > bestScore) { bestScore = burst; best = i; }
+        if (burst >= needBurst && burst > bestScore) { bestScore = burst; best = i; }
       }
-      if (best >= 0 && now - lastCrack > 900) {
+      if (best >= 0 && now - lastCrack > gap) {
         const gx = best % GW, gy = (best / GW) | 0;
         crackAt((gx + 0.5) / GW, (gy + 0.5) / GH, 0.55 + bestScore * 0.05); lastCrack = now;
         for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) { const j = (gy + y) * GW + gx + x; if (gx + x >= 0 && gx + x < GW && j >= 0 && j < cool.length) cool[j] = 2.0; }
@@ -896,14 +943,14 @@ SCENES.pond = (() => {
         const want = Math.atan2(fy + ay * 0.02, fx + ax * 0.02);
         let da = want - f.a; da = Math.atan2(Math.sin(da), Math.cos(da));
         f.a += (da * (2 + scared * 8) + wander * 0.6) * dt;
-        f.sp += ((0.035 + scared * 0.45) - f.sp) * Math.min(1, dt * 4);
+        f.sp += ((0.035 + scared * (calmOn() ? 0.22 : 0.45)) - f.sp) * Math.min(1, dt * 4);
         f.x += Math.cos(f.a) * f.sp * dt / A; f.y += Math.sin(f.a) * f.sp * dt;
         f.ph += dt * (4 + f.sp * 60);
       }
       uN.value = fish.length;
       fish.forEach((f, i) => { uFish.value[i].set(f.x, f.y, f.a, f.size); uFishB.value[i].set(f.seed, f.ph, 0, 0); });
     },
-    render() { pass(view); },
+    render(target) { pass(view, target); },
   };
 })();
 
@@ -936,14 +983,14 @@ SCENES.snow = (() => {
       vec3 ground = vec3(0.13, 0.14, 0.16) * (0.75 + 0.5 * fbm(p * 7.0));
       vec3 col = mix(ground, snow, smoothstep(0.04, 0.3, d));
       vec2 sc = floor(p * 320.0);
-      col += step(0.997, hash(sc)) * (0.5 + 0.5 * sin(uTime * 4.0 + hash(sc + 2.0) * 30.0)) * smoothstep(0.75, 1.0, d) * 0.9;   // glints
+      col += step(0.997, hash(sc)) * (0.5 + 0.5 * sin(uTime * twk() + hash(sc + 2.0) * 30.0)) * smoothstep(0.75, 1.0, d) * mix(0.9, 0.45, uCalm);   // glints
       if (uFlakes > 0.5) col += flakes(p, 0.0) * 0.55;
       gl_FragColor = vec4(col, 1.0);
     }`, { uDepth: { value: null }, uFlakes: { value: 1 } });
   return {
     init() { pp.clear(1); },
     update() { sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uRefill.value = S.snow.refill; pass(sim, pp.b); pp.swap(); },
-    render() { view.uniforms.uDepth.value = pp.a.texture; view.uniforms.uFlakes.value = S.snow.flakes ? 1 : 0; pass(view); },
+    render(target) { view.uniforms.uDepth.value = pp.a.texture; view.uniforms.uFlakes.value = S.snow.flakes ? 1 : 0; pass(view, target); },
   };
 })();
 
@@ -962,7 +1009,10 @@ function switchScene(id) {
 function onSetting(k) {
   if (k === '*' || k === 'mirror') CU.uMirror.value = S.mirror ? 1 : 0;
   if (k === '*' || k === 'flipY') CU.uFlipY.value = S.flipY ? 1 : 0;
-  if (k === '*' || k === 'volume') { if (master) master.gain.value = S.volume; }
+  if (k === '*' || k === 'volume' || k === 'calm.on') { if (master) master.gain.value = S.volume * (calmOn() ? 0.5 : 1); }
+  if (k === '*' || k.startsWith('calm.')) { CU.uCalm.value = calmOn() ? 1 : 0; $('#ring').style.display = calmOn() && S.calm.ring && +S.calm.session > 0 ? 'block' : 'none'; }
+  if ((k === 'calm.on' || k === 'calm.seated') && S.scene === 'lights') SCENES.lights.rebuild();
+  if (k === 'calm.session' || k === 'calm.on') sessionStart = performance.now();
   if (k === '*' || k === 'pip') $('#pip').style.display = S.pip ? 'block' : 'none';
   if (k === '*') updateHom();
   if (k.startsWith('lights.') && S.scene === 'lights') SCENES.lights.rebuild();
@@ -1024,8 +1074,61 @@ function drawPip() {
   pctx.putImageData(pimg, 0, 0);
 }
 
+// --- Output stage: brightness cap + flash limiter ------------------------------
+// Each frame, every pixel may only move a limited amount toward the new picture. In sensory-friendly
+// mode that rules out flashes (a full black→white swing takes ~0.4 s) and turns scene cuts into fades.
+const rtOpt = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
+let sceneRT = new THREE.WebGLRenderTarget(4, 4, rtOpt), outA = new THREE.WebGLRenderTarget(4, 4, rtOpt), outB = new THREE.WebGLRenderTarget(4, 4, rtOpt);
+const compMat = mat(`uniform sampler2D uNew, uPrevOut; uniform float uLimit, uBright;
+  void main(){ vec3 n = texture2D(uNew, vUv).rgb * uBright, p = texture2D(uPrevOut, vUv).rgb;
+    gl_FragColor = vec4(p + clamp(n - p, -uLimit, uLimit), 1.0); }`, { uNew: { value: null }, uPrevOut: { value: null }, uLimit: { value: 1 }, uBright: { value: 1 } });
+const copyMat = mat(`uniform sampler2D uSrc; void main(){ gl_FragColor = vec4(texture2D(uSrc, vUv).rgb, 1.0); }`, { uSrc: { value: null } });
+function present(dt) {
+  compMat.uniforms.uNew.value = sceneRT.texture; compMat.uniforms.uPrevOut.value = outA.texture;
+  compMat.uniforms.uLimit.value = calmOn() ? 2.5 * dt : 1.0;
+  compMat.uniforms.uBright.value = S.bright * (paused ? 0.35 : 1);
+  pass(compMat, outB); [outA, outB] = [outB, outA];
+  copyMat.uniforms.uSrc.value = outA.texture; pass(copyMat, null);
+}
+
+// --- Sessions (sensory-friendly mode): predictable start and a gentle ending -------
+let sessionStart = performance.now(), sessionState = 'running', paused = false;
+const overlay = $('#overlay');
+function startSession() {
+  paused = false; sessionState = 'running'; sessionStart = performance.now();
+  overlay.classList.remove('show', 'paused'); SCENES[S.scene].init(); syncUI();
+}
+function endSession(now) {
+  if (sessionState !== 'running') return;
+  sessionState = 'ending'; overlay.classList.remove('paused');
+  $('#ovBig').textContent = 'All done!'; $('#ovSmall').textContent = 'Thank you for playing ❄';
+  overlay.classList.add('show');
+  if (now) hint('Session ended — press Enter to start again', 3000);
+}
+function togglePause() {
+  if (sessionState !== 'running') return;
+  paused = !paused;
+  $('#ovBig').textContent = 'Paused'; $('#ovSmall').textContent = '';
+  overlay.classList.toggle('paused', paused); overlay.classList.toggle('show', paused);
+  $('#sessPause').textContent = paused ? 'Resume' : 'Pause';
+}
+function updateSession(now) {
+  const mins = +S.calm.session, on = calmOn() && mins > 0;
+  if (!on && sessionState !== 'running') startSession();   // mode or timer switched off during "All done": resume
+  if (on && sessionState === 'running' && !paused) {
+    const left = 1 - (now - sessionStart) / (mins * 60000);
+    const arc = $('#ringArc'); arc.style.strokeDashoffset = String(138.2 * (1 - Math.max(0, left)));
+    arc.style.stroke = left < 0.15 ? '#ffd49a' : '#9fd8ff';   // last stretch: warm colour as a gentle heads-up
+    if (left <= 0) endSession(false);
+  }
+}
+
 // --- Main loop -----------------------------------------------------------------
-function resize() { renderer.setSize(innerWidth, innerHeight, false); CU.uAspect.value = innerWidth / innerHeight; }
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false); CU.uAspect.value = innerWidth / innerHeight;
+  const v = renderer.getDrawingBufferSize(new THREE.Vector2());
+  for (const rt of [sceneRT, outA, outB]) rt.setSize(v.x, v.y);
+}
 addEventListener('resize', resize);
 let last = performance.now(), fpsN = 0, fpsT = 0, fps = 0;
 function frame(now) {
@@ -1033,15 +1136,17 @@ function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now;
   fpsN++; fpsT += dt; if (fpsT > 0.5) { fps = Math.round(fpsN / fpsT); fpsN = 0; fpsT = 0; }
   const t = now / 1000; CU.uTime.value = t; CU.uDt.value = dt;
-  processInput(dt, t);
-  updateGrid(dt);
+  const frozen = paused || sessionState !== 'running';   // paused or "All done": the scene holds still
+  if (!frozen) { processInput(dt, t); updateGrid(dt); }
   const sc = SCENES[S.scene];
-  sc.update(dt); renderer.setRenderTarget(null); renderer.clear(); sc.render();
+  if (!frozen) sc.update(dt);
+  sc.render(sceneRT); present(dt);
+  updateSession(now);
   if (S.pip && haveFrame) drawPip();
   if (calib.classList.contains('show')) drawCalib();
   // attract mode: rotate through scenes of the same group
   const cyc = +S.cycle;
-  if (cyc > 0 && now - sceneStart > cyc * 60000) {
+  if (cyc > 0 && !frozen && now - sceneStart > cyc * 60000) {
     const grp = SCENE_LIST.filter(s => s.group === sceneMeta().group), i = grp.findIndex(s => s.id === S.scene);
     switchScene(grp[(i + 1) % grp.length].id);
   }
@@ -1052,7 +1157,7 @@ function frame(now) {
 }
 
 function startDemo() {
-  demo = true; live = false; bgReady = false; $('#start').classList.add('gone');
+  demo = true; live = false; bgReady = false; $('#start').classList.add('gone'); startSession();
   audioInit(); hint('Demo — synthetic people, no camera', 3000);
 }
 $('#startCam').onclick = async () => {
@@ -1061,7 +1166,7 @@ $('#startCam').onclick = async () => {
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('This page cannot use the camera here (it needs https:// or the launcher).');
     await startCamera();
-    $('#start').classList.add('gone');
+    $('#start').classList.add('gone'); startSession();
     hint('Step out of view for a moment while it learns the empty scene', 4000);
   } catch (e) {
     console.error(e);
@@ -1074,6 +1179,7 @@ $('#startDemo').onclick = startDemo;
 // URL shortcuts for kiosks: #frost #aurora #lights #pond #snow, add -demo for the camera-free loop (e.g. #snow-demo)
 const hashScene = SCENE_LIST.find(s => location.hash.includes(s.id));
 if (hashScene) S.scene = hashScene.id;
+if (/arc|calm/.test(location.hash)) S.calm.on = true;
 bindUI(); resize(); onSetting('*'); syncUI();
 SCENES[S.scene].init();
 togglePanel(innerWidth >= 700);
