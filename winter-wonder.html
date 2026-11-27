@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Winter Wonder</title>
+<!--
+  WINTER WONDER — interactive projection scenes driven by a webcam
+  ------------------------------------------------------------------
+  Wall scenes:  Frosted window · Aurora · Light conductor
+  Floor scenes: Frozen pond · Fresh snow
+
+  How it "sees" people: no AI models. The camera learns what the empty scene
+  looks like (background) and marks pixels that differ (presence) or that just
+  changed (motion). That runs fast on a mini PC or phone and works in dim light.
+  Everything runs in this browser tab; the video never leaves the computer.
+
+  Code map (search "§"):
+    §1 Settings & UI       §4 Shared GL + shaders     §6 Scenes (one object each)
+    §2 Camera input        §5 Sound                   §7 Calibration, PiP, loop
+    §3 Mapping (camera ↔ projection)
+  Add a scene: write an object like the ones in §6 and add it to SCENES.
+-->
+<script>
+  // Libraries: bundled ./vendor copy when served (launcher / GitHub Pages), CDN when opened from disk.
+  window.WW_LOCAL = location.protocol.startsWith('http');
+  (function () {
+    var src = WW_LOCAL ? './vendor/three/build/three.module.js' : 'https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js';
+    var el = document.createElement('script'); el.type = 'importmap';
+    el.textContent = JSON.stringify({ imports: { three: src } });
+    document.currentScript.after(el);
+  })();
+</script>
+<style>
+  :root{
+    --bg:#05070b; --panel:rgba(12,16,22,.92); --line:#1f2833; --line2:#2b3542;
+    --text:#dfe6ee; --muted:#8190a0; --accent:#7fd8ff; --warm:#ffcf7a;
+    --font: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.4 var(--font);overflow:hidden}
+  body.hidecursor{cursor:none}
+  button,select,input{font:inherit;color:inherit}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+  video{display:none}
+
+  #panel{position:fixed;top:12px;right:12px;bottom:12px;width:300px;display:flex;flex-direction:column;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;backdrop-filter:blur(10px);
+    box-shadow:0 10px 40px rgba(0,0,0,.5);transition:transform .25s ease;z-index:10}
+  #panel.hidden{transform:translateX(calc(100% + 24px))}
+  #panel header{padding:12px 14px 10px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  #panel header h1{font-size:15px;margin:0;font-weight:650;white-space:nowrap}
+  #panel header h1 b{color:var(--accent);font-weight:650}
+  #closePanel{margin-left:auto}
+  #status{order:3;flex-basis:100%;font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px}
+  #status .dot{width:7px;height:7px;border-radius:50%;background:#555}
+  #status.ok .dot{background:#3ddc84;box-shadow:0 0 6px #3ddc84} #status.warn .dot{background:#ffb84d}
+  #panelBody{overflow-y:auto;padding:4px 14px 14px;flex:1}
+  section{padding:12px 0 6px;border-bottom:1px solid var(--line)}
+  section:last-child{border-bottom:0}
+  section h2{font-size:10.5px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);margin:0 0 10px;font-weight:600}
+  .scenes{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  .scenes button{background:#141a21;border:1px solid var(--line2);border-radius:8px;padding:8px 6px;cursor:pointer;text-align:left;font-size:12px}
+  .scenes button small{display:block;color:var(--muted);font-size:10.5px}
+  .scenes button.on{border-color:var(--accent);background:#162430}
+  .sw{display:flex;align-items:center;gap:8px;cursor:pointer;padding:3px 0;user-select:none}
+  .sw input{display:none}
+  .sw span{width:30px;height:17px;border-radius:9px;background:#26303c;position:relative;flex:none;transition:background .15s}
+  .sw span::after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:50%;background:#8b96a5;transition:transform .15s,background .15s}
+  .sw input:checked + span{background:rgba(127,216,255,.35)}
+  .sw input:checked + span::after{transform:translateX(13px);background:var(--accent)}
+  .rng{margin:6px 0 10px}
+  .rng .row{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}
+  .rng output{color:var(--muted);font-variant-numeric:tabular-nums}
+  input[type=range]{width:100%;height:18px;background:transparent;-webkit-appearance:none;appearance:none;margin:0}
+  input[type=range]::-webkit-slider-runnable-track{height:4px;background:#26303c;border-radius:2px}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:var(--accent);margin-top:-5px;border:2px solid #0b0f14}
+  input[type=range]::-moz-range-track{height:4px;background:#26303c;border-radius:2px}
+  input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:var(--accent);border:2px solid #0b0f14}
+  select{width:100%;background:#141a21;border:1px solid var(--line2);border-radius:7px;padding:6px 8px;margin:2px 0 8px}
+  .field{font-size:12px;margin:4px 0 2px}
+  .btn{background:#1a222c;border:1px solid var(--line2);border-radius:7px;padding:7px 10px;cursor:pointer;font-size:12px}
+  .btn:hover{border-color:#3a4757}
+  .btn.primary{background:var(--accent);color:#041018;border-color:var(--accent);font-weight:600}
+  .btn:disabled{opacity:.5;cursor:default}
+  .btns{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+  .note{font-size:11px;color:var(--muted);margin:6px 0}
+  [data-scene-only]{display:none}
+  kbd{background:#1c242e;border:1px solid var(--line2);border-radius:3px;padding:0 4px;font-size:10px}
+  #fab{position:fixed;top:12px;right:12px;z-index:9;display:none}
+  .hint{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:rgba(10,14,19,.85);border:1px solid var(--line2);
+    padding:8px 14px;border-radius:20px;font-size:12.5px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:8;white-space:nowrap}
+  .hint.show{opacity:1}
+  #pip{position:fixed;left:12px;bottom:12px;width:288px;height:162px;border:1px solid var(--line2);border-radius:6px;image-rendering:pixelated;display:none;z-index:7;background:#000}
+  #start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:20;background:rgba(4,6,9,.7);backdrop-filter:blur(6px)}
+  #start.gone{display:none}
+  .card{width:min(460px,92vw);background:#0e1218;border:1px solid var(--line2);border-radius:14px;padding:26px 26px 20px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+  .card h2{margin:0 0 6px;font-size:22px} .card h2 b{color:var(--accent)}
+  .card p{color:#aab4c1;margin:8px 0 16px}
+  .card .priv{font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+  #wwErr{color:#ffb2a8;font-size:12px;min-height:1em}
+
+  /* calibration */
+  #calib{position:fixed;inset:0;z-index:30;background:#000;display:none}
+  #calib.show{display:block}
+  #calibView{position:absolute;left:0;top:0}
+  .handle{position:absolute;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;border:2px solid var(--warm);
+    background:rgba(255,207,122,.2);color:var(--warm);font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;cursor:grab;touch-action:none;user-select:none}
+  #calibBar{position:absolute;left:50%;top:14px;transform:translateX(-50%);background:rgba(10,14,19,.9);border:1px solid var(--line2);border-radius:10px;padding:10px 14px;max-width:min(640px,94vw);font-size:12.5px}
+  #calibBar .btns{justify-content:flex-end;margin-bottom:0}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<video id="video" playsinline muted></video>
+<canvas id="pip" width="192" height="108" title="What the camera detects: red = person, cyan = movement"></canvas>
+
+<div id="fab"><button class="btn" id="openPanel" title="Show controls (H)">☰ Controls</button></div>
+
+<aside id="panel">
+  <header>
+    <h1>Winter <b>Wonder</b></h1>
+    <button class="btn" id="closePanel" title="Hide controls (H)" style="padding:3px 8px">✕</button>
+    <div id="status"><span class="dot"></span><span id="statusText">Idle</span></div>
+  </header>
+  <div id="panelBody">
+    <section>
+      <h2>Scene</h2>
+      <div class="scenes" id="sceneBtns"></div>
+      <div class="field" style="margin-top:10px">Auto-switch scenes (same wall/floor group)</div>
+      <select data-key="cycle">
+        <option value="0">Off</option><option value="1">Every minute</option><option value="3">Every 3 minutes</option><option value="10">Every 10 minutes</option>
+      </select>
+    </section>
+
+    <section data-scene-only="frost">
+      <h2>Frosted window</h2>
+      <div class="rng"><div class="row"><label>Refreeze speed</label><output data-for="frost.refreeze"></output></div>
+        <input type="range" data-key="frost.refreeze" min="0.05" max="2" step="0.01"></div>
+      <div class="field">Behind the glass</div>
+      <select data-key="frost.bg">
+        <option value="bokeh">Twinkling lights</option>
+        <option value="camera">Live camera (see yourself)</option>
+        <option value="image">Your picture…</option>
+      </select>
+      <input type="file" id="bgFile" accept="image/*" style="display:none">
+      <div class="btns"><button class="btn" id="pickBg">Choose picture…</button></div>
+      <label class="sw"><input type="checkbox" data-key="frost.frame"><span></span>Window frame</label>
+    </section>
+
+    <section data-scene-only="aurora">
+      <h2>Aurora</h2>
+      <div class="rng"><div class="row"><label>Trail length</label><output data-for="aurora.trail"></output></div>
+        <input type="range" data-key="aurora.trail" min="0" max="1" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Brightness</label><output data-for="aurora.gain"></output></div>
+        <input type="range" data-key="aurora.gain" min="0.3" max="2.5" step="0.01"></div>
+      <label class="sw"><input type="checkbox" data-key="aurora.silhouettes"><span></span>Show people as silhouettes</label>
+    </section>
+
+    <section data-scene-only="lights">
+      <h2>Light conductor</h2>
+      <div class="rng"><div class="row"><label>Strands</label><output data-for="lights.rows"></output></div>
+        <input type="range" data-key="lights.rows" min="2" max="8" step="1"></div>
+      <div class="rng"><div class="row"><label>Bulbs per strand</label><output data-for="lights.perRow"></output></div>
+        <input type="range" data-key="lights.perRow" min="8" max="40" step="1"></div>
+      <div class="field">Bulb colours</div>
+      <select data-key="lights.palette">
+        <option value="classic">Classic multicolour</option>
+        <option value="warm">Warm white</option>
+        <option value="ice">Ice blue &amp; white</option>
+        <option value="candy">Candy cane</option>
+      </select>
+    </section>
+
+    <section data-scene-only="pond">
+      <h2>Frozen pond</h2>
+      <div class="rng"><div class="row"><label>Fish</label><output data-for="pond.fish"></output></div>
+        <input type="range" data-key="pond.fish" min="0" max="16" step="1"></div>
+      <div class="rng"><div class="row"><label>Cracks heal speed</label><output data-for="pond.heal"></output></div>
+        <input type="range" data-key="pond.heal" min="0.2" max="3" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Stomp needed to crack</label><output data-for="pond.stomp"></output></div>
+        <input type="range" data-key="pond.stomp" min="0.2" max="0.9" step="0.01"></div>
+    </section>
+
+    <section data-scene-only="snow">
+      <h2>Fresh snow</h2>
+      <div class="rng"><div class="row"><label>Snow refill speed</label><output data-for="snow.refill"></output></div>
+        <input type="range" data-key="snow.refill" min="0.02" max="2" step="0.01"></div>
+      <label class="sw"><input type="checkbox" data-key="snow.flakes"><span></span>Falling flakes</label>
+    </section>
+
+    <section>
+      <h2>Camera &amp; projection</h2>
+      <div class="rng"><div class="row"><label>Sensitivity</label><output data-for="sensitivity"></output></div>
+        <input type="range" data-key="sensitivity" min="0" max="1" step="0.01"></div>
+      <div class="btns">
+        <button class="btn" id="captureBg" title="B">Re-learn empty scene</button>
+        <button class="btn" id="calibrate" title="C">Calibrate corners…</button>
+      </div>
+      <p class="note">Re-learn with nobody in view after moving the camera or changing the lights.</p>
+      <label class="sw"><input type="checkbox" data-key="mirror"><span></span>Mirror (camera facing people)</label>
+      <label class="sw"><input type="checkbox" data-key="flipY"><span></span>Flip upside down</label>
+      <label class="sw"><input type="checkbox" data-key="pip"><span></span>Show what the camera detects</label>
+      <div class="field">Camera</div>
+      <select id="camSelect"><option value="">Default camera</option></select>
+    </section>
+
+    <section>
+      <h2>Sound</h2>
+      <label class="sw"><input type="checkbox" data-key="sound"><span></span>Sound effects</label>
+      <div class="rng"><div class="row"><label>Volume</label><output data-for="volume"></output></div>
+        <input type="range" data-key="volume" min="0" max="1" step="0.01"></div>
+    </section>
+
+    <section>
+      <h2>Show</h2>
+      <div class="btns"><button class="btn primary" id="projBtn">Projector mode</button><button class="btn" id="resetAll">Reset settings</button></div>
+      <p class="note">Projector mode goes fullscreen and hides everything. Press <kbd>H</kbd> for controls, <kbd>Esc</kbd> to leave fullscreen.</p>
+      <p class="note"><kbd>1</kbd>–<kbd>5</kbd> scenes · <kbd>C</kbd> calibrate · <kbd>B</kbd> re-learn · <kbd>P</kbd> detection view · <kbd>F</kbd> fullscreen</p>
+    </section>
+  </div>
+</aside>
+
+<div id="calib">
+  <canvas id="calibView"></canvas>
+  <div class="handle" data-i="0">TL</div><div class="handle" data-i="1">TR</div>
+  <div class="handle" data-i="2">BR</div><div class="handle" data-i="3">BL</div>
+  <div id="calibBar">
+    <b>Calibrate (floor or window setups)</b><br>
+    This is the camera's view. Drag the four handles onto the corners of the <b>projected picture</b> as the camera sees it:
+    TL = its top-left as you face it, and so on. Tip: mark the corners with tape first.
+    <div class="btns"><button class="btn" id="calibReset">Reset to full frame</button><button class="btn primary" id="calibDone">Done</button></div>
+  </div>
+</div>
+
+<div id="start">
+  <div class="card">
+    <h2>Winter <b>Wonder</b></h2>
+    <p>Interactive winter scenes for a wall or floor. People wipe frost off a window, paint the aurora, play strings of lights, crack a frozen pond and leave tracks in fresh snow.</p>
+    <div class="btns">
+      <button class="btn primary" id="startCam">Start camera</button>
+      <button class="btn" id="startDemo">Demo without camera</button>
+    </div>
+    <div id="wwErr"></div>
+    <div class="priv">🔒 Runs entirely in this browser. The camera feed is never uploaded or recorded.</div>
+  </div>
+</div>
+<div class="hint" id="hint"></div>
+
+<script>
+  // If the app's code can't load (no internet when opened from disk, blocked CDN), say so instead of failing silently.
+  setTimeout(function () {
+    if (window.ww) return;
+    document.getElementById('wwErr').innerHTML = WW_LOCAL
+      ? 'The app failed to load. Reload the page.'
+      : "The 3D engine couldn't be downloaded. Open this through the launcher or your web address, or check the internet connection.";
+    ['startCam', 'startDemo'].forEach(function (id) { document.getElementById(id).disabled = true; });
+  }, 12000);
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+
+/* =====================================================================
+   §1 SETTINGS & UI
+   ===================================================================== */
+const SCENE_LIST = [
+  { id: 'frost',  name: 'Frosted window',  group: 'wall',  tip: 'Wipe the frost off the glass' },
+  { id: 'aurora', name: 'Aurora',          group: 'wall',  tip: 'Move to paint the northern lights' },
+  { id: 'lights', name: 'Light conductor', group: 'wall',  tip: 'Wave at the lights to play them' },
+  { id: 'pond',   name: 'Frozen pond',     group: 'floor', tip: 'Stomp to crack the ice' },
+  { id: 'snow',   name: 'Fresh snow',      group: 'floor', tip: 'Leave footprints and snow angels' },
+];
+const DEFAULTS = {
+  scene: 'frost', cycle: '0', sensitivity: 0.55, mirror: true, flipY: false, pip: false, sound: true, volume: 0.6,
+  corners: [[0, 0], [1, 0], [1, 1], [0, 1]],            // projection corners in the camera image (TL, TR, BR, BL)
+  frost:  { refreeze: 0.35, bg: 'bokeh', frame: true },
+  aurora: { trail: 0.65, gain: 1.0, silhouettes: true },
+  lights: { rows: 5, perRow: 22, palette: 'classic' },
+  pond:   { fish: 10, heal: 1.4, stomp: 0.55 },
+  snow:   { refill: 0.25, flakes: true },
+};
+const STORE = 'winter-wonder-settings-v1';
+const S = (() => {
+  const s = structuredClone(DEFAULTS);
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORE) || '{}');
+    for (const k in saved) s[k] = (s[k] && typeof s[k] === 'object' && !Array.isArray(s[k])) ? Object.assign(s[k], saved[k]) : saved[k];
+  } catch (e) {}
+  return s;
+})();
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) {} };
+const getP = (p) => p.split('.').reduce((o, k) => o?.[k], S);
+const setP = (p, v) => { const k = p.split('.'), last = k.pop(); k.reduce((o, x) => o[x], S)[last] = v; };
+const FMT = {
+  sensitivity: v => Math.round(v * 100) + '%', volume: v => Math.round(v * 100) + '%',
+  'frost.refreeze': v => v.toFixed(2) + '×', 'aurora.trail': v => Math.round(v * 100) + '%', 'aurora.gain': v => v.toFixed(2) + '×',
+  'lights.rows': v => v, 'lights.perRow': v => v, 'pond.fish': v => v, 'pond.heal': v => v.toFixed(2) + '×',
+  'pond.stomp': v => Math.round(v * 100) + '%', 'snow.refill': v => v.toFixed(2) + '×',
+};
+
+function syncUI() {
+  $$('[data-key]').forEach(el => {
+    const k = el.dataset.key, v = getP(k);
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v;
+    const out = document.querySelector(`output[data-for="${k}"]`); if (out && FMT[k]) out.textContent = FMT[k](+v);
+  });
+  $$('#sceneBtns button').forEach(b => b.classList.toggle('on', b.dataset.id === S.scene));
+  $$('[data-scene-only]').forEach(el => el.style.display = el.dataset.sceneOnly === S.scene ? 'block' : 'none');
+}
+function setSetting(k, v) { setP(k, v); onSetting(k); syncUI(); save(); }
+function bindUI() {
+  $('#sceneBtns').innerHTML = SCENE_LIST.map((s, i) => `<button data-id="${s.id}"><b>${i + 1}</b> ${s.name}<small>${s.group === 'wall' ? 'Wall / window' : 'Floor'}</small></button>`).join('');
+  $('#sceneBtns').onclick = e => { const b = e.target.closest('button'); if (b) switchScene(b.dataset.id); };
+  $$('[data-key]').forEach(el => {
+    const k = el.dataset.key;
+    if (el.type === 'checkbox') el.onchange = () => setSetting(k, el.checked);
+    else if (el.type === 'range') el.oninput = () => setSetting(k, parseFloat(el.value));
+    else el.onchange = () => setSetting(k, el.value);
+  });
+  $('#openPanel').onclick = () => togglePanel(true);
+  $('#closePanel').onclick = () => togglePanel(false);
+  $('#projBtn').onclick = projectorMode;
+  $('#resetAll').onclick = () => { const keep = S.corners; Object.assign(S, structuredClone(DEFAULTS)); S.corners = keep; save(); onSetting('*'); syncUI(); };
+  $('#captureBg').onclick = relearn;
+  $('#calibrate').onclick = openCalib;
+  $('#pickBg').onclick = () => $('#bgFile').click();
+  $('#bgFile').onchange = e => { const f = e.target.files[0]; if (f) loadBgImage(f); e.target.value = ''; };
+  $('#camSelect').onchange = e => startCamera(e.target.value).catch(err => hint(err.message, 4000));
+  addEventListener('keydown', e => {
+    if (e.target.matches('input,select,textarea') || $('#calib').classList.contains('show')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'h') togglePanel();
+    else if (k === 'f') toggleFullscreen();
+    else if (k === 'c') openCalib();
+    else if (k === 'b') relearn();
+    else if (k === 'p') setSetting('pip', !S.pip);
+    else if (k >= '1' && k <= String(SCENE_LIST.length)) switchScene(SCENE_LIST[+k - 1].id);
+  });
+  // hide the cursor after 2 s without movement (projector use)
+  let cursorT; addEventListener('pointermove', () => { document.body.classList.remove('hidecursor'); clearTimeout(cursorT); cursorT = setTimeout(() => document.body.classList.add('hidecursor'), 2000); });
+}
+function togglePanel(force) {
+  const p = $('#panel'), show = force ?? p.classList.contains('hidden');
+  p.classList.toggle('hidden', !show); $('#fab').style.display = show ? 'none' : 'block';
+}
+function toggleFullscreen() { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {} }
+function projectorMode() {
+  togglePanel(false); $('#fab').style.display = 'none';
+  try { document.documentElement.requestFullscreen(); } catch (e) {}
+  hint('Projector mode — press H for controls', 2500);
+}
+let hintT;
+function hint(msg, ms = 2400) { const h = $('#hint'); h.textContent = msg; h.classList.add('show'); clearTimeout(hintT); if (ms) hintT = setTimeout(() => h.classList.remove('show'), ms); }
+function setStatus(t, cls) { $('#statusText').textContent = t; $('#status').className = cls || ''; }
+
+/* =====================================================================
+   §2 CAMERA INPUT → presence / motion mask (192×108, CPU)
+   R = presence (differs from the learned empty scene), G = recent motion.
+   ===================================================================== */
+const IW = 192, IH = 108, video = $('#video');
+const inCan = document.createElement('canvas'); inCan.width = IW; inCan.height = IH;
+const ictx = inCan.getContext('2d', { willReadFrequently: true });
+const prev = new Float32Array(IW * IH), bg = new Float32Array(IW * IH);
+const presence = new Float32Array(IW * IH), motion = new Float32Array(IW * IH);
+const maskData = new Uint8Array(IW * IH * 4);
+const maskTex = new THREE.DataTexture(maskData, IW, IH, THREE.RGBAFormat);   // row 0 = top of the camera image
+maskTex.magFilter = maskTex.minFilter = THREE.LinearFilter; maskTex.needsUpdate = true;
+let bgReady = false, stream = null, live = false, demo = false, haveFrame = false;
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+function relearn() { bgReady = false; hint('Learning the empty scene…'); }
+
+function processInput(dt, t) {
+  if (demo) drawDemo(t);
+  else if (live && video.readyState >= 2) ictx.drawImage(video, 0, 0, IW, IH);
+  else return;
+  haveFrame = true;
+  const px = ictx.getImageData(0, 0, IW, IH).data;
+  const thr = 8 + (1 - S.sensitivity) * 52;            // grey-level difference that counts as "someone"
+  const adapt = 1 - Math.pow(1 - 0.015, dt * 60);       // empty-scene model slowly follows lighting changes
+  const hold = Math.pow(0.55, dt * 60);
+  for (let i = 0, j = 0; i < IW * IH; i++, j += 4) {
+    const g = 0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2];
+    if (!bgReady) { bg[i] = g; prev[i] = g; }
+    const p = smooth(thr, thr * 1.8, Math.abs(g - bg[i]));
+    const m = smooth(thr * 0.5, thr * 1.4, Math.abs(g - prev[i]));
+    // Empty-scene model: follows lighting changes quickly where nobody is, and slowly (~8 s) under a person.
+    // That slow rate also clears "ghosts" left when someone who stood still walks away.
+    bg[i] += (g - bg[i]) * adapt * (p > 0.5 ? 0.15 : 1);
+    prev[i] = g; presence[i] = p; motion[i] = Math.max(m, motion[i] * hold);
+    maskData[j] = p * 255; maskData[j + 1] = motion[i] * 255; maskData[j + 3] = 255;
+  }
+  bgReady = true; maskTex.needsUpdate = true;
+}
+
+// Demo: synthetic people drawn into the camera canvas (front view for wall scenes, top-down for floor).
+function drawDemo(t) {
+  ictx.fillStyle = '#000'; ictx.fillRect(0, 0, IW, IH); ictx.fillStyle = '#fff'; ictx.strokeStyle = '#fff'; ictx.lineCap = 'round';
+  const floor = sceneMeta().group === 'floor';
+  for (let k = 0; k < 3; k++) {
+    if (!floor) {
+      const x = IW * (0.22 + 0.28 * k + 0.12 * Math.sin(t * 0.35 + k * 2)), y = IH * 0.58 + Math.sin(t * 3 + k) * 1.5;
+      ictx.beginPath(); ictx.ellipse(x, y, 9, 21, 0, 0, Math.PI * 2); ictx.fill();
+      ictx.beginPath(); ictx.arc(x, y - 29, 6.5, 0, Math.PI * 2); ictx.fill();
+      ictx.lineWidth = 4.5;
+      const wave = k === 1 ? Math.sin(t * 5) * 1.1 : Math.sin(t * 1.3 + k) * 0.5;
+      ictx.beginPath(); ictx.moveTo(x + 7, y - 15); ictx.lineTo(x + 7 + Math.cos(-1.2 + wave) * 22, y - 15 + Math.sin(-1.2 + wave) * 22); ictx.stroke();
+      ictx.beginPath(); ictx.moveTo(x - 7, y - 15); ictx.lineTo(x - 18, y + 6); ictx.stroke();
+      ictx.beginPath(); ictx.moveTo(x - 4, y + 18); ictx.lineTo(x - 6, IH); ictx.moveTo(x + 4, y + 18); ictx.lineTo(x + 6, IH); ictx.stroke();
+    } else {
+      // walkers crossing the floor; feet land in alternating steps
+      const sp = 0.06 + 0.02 * k, ph = (t * sp + k * 0.37) % 1.2 - 0.1;
+      const dirY = k === 1 ? -1 : 1, baseY = IH * (0.25 + 0.25 * k);
+      const cx = IW * ph, cy = baseY + Math.sin(ph * 6 + k) * 10 * dirY;
+      const step = Math.floor(t * 2.2 + k), fx = IW * ((step / 2.2) * sp + k * 0.37) % (IW * 1.2);
+      for (const side of [-1, 1]) {
+        const lead = (step % 2 === 0) === (side > 0);
+        const ox = lead ? 6 : -2;
+        ictx.beginPath(); ictx.ellipse(cx + ox, cy + side * 4, 5, 2.4, 0, 0, Math.PI * 2); ictx.fill();
+      }
+      if (k === 2 && Math.sin(t * 0.7) > 0.97) { ictx.beginPath(); ictx.ellipse(cx, cy, 14, 10, 0, 0, Math.PI * 2); ictx.fill(); }   // a stomp / snow angel
+    }
+  }
+}
+
+async function startCamera(deviceId) {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+    video: deviceId ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 360 } } : { width: { ideal: 640 }, height: { ideal: 360 } } });
+  video.srcObject = stream; await video.play();
+  live = true; demo = false; bgReady = false;
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const cur = stream.getVideoTracks()[0].getSettings().deviceId;
+    $('#camSelect').innerHTML = cams.map((c, i) => `<option value="${c.deviceId}" ${c.deviceId === cur ? 'selected' : ''}>${c.label || 'Camera ' + (i + 1)}</option>`).join('');
+  } catch (e) {}
+}
+
+/* =====================================================================
+   §3 MAPPING projection ↔ camera. Output image coords (u right, v down)
+   → [mirror/flip] → homography (unit square → the 4 calibrated corners).
+   ===================================================================== */
+let HOM = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+function squareToQuad(p) {   // Heckbert: (0,0),(1,0),(1,1),(0,1) → p0..p3
+  const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = p;
+  const sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+  let g = 0, h = 0;
+  if (Math.abs(sx) > 1e-9 || Math.abs(sy) > 1e-9) {
+    const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2, den = dx1 * dy2 - dx2 * dy1;
+    g = (sx * dy2 - dx2 * sy) / den; h = (dx1 * sy - sx * dy1) / den;
+  }
+  return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1];
+}
+function updateHom() { HOM = squareToQuad(S.corners); CU.uHom.value.set(...HOM); }
+function toCam(u, v) {
+  if (S.mirror) u = 1 - u; if (S.flipY) v = 1 - v;
+  const H = HOM, z = H[6] * u + H[7] * v + 1;
+  return [(H[0] * u + H[1] * v + H[2]) / z, (H[3] * u + H[4] * v + H[5]) / z];
+}
+function sampleCPU(arr, u, v) {   // output coords → value from a camera-space array
+  const [cu, cv] = toCam(u, v);
+  if (cu < 0 || cv < 0 || cu > 1 || cv > 1) return 0;
+  return arr[Math.min(IH - 1, (cv * IH) | 0) * IW + Math.min(IW - 1, (cu * IW) | 0)];
+}
+// Coarse grid of presence/motion in OUTPUT space, shared by the CPU-side effects (fish, stomps, bulbs).
+const GW = 64, GH = 36, gridP = new Float32Array(GW * GH), gridM = new Float32Array(GW * GH), gridMslow = new Float32Array(GW * GH);
+function updateGrid(dt) {
+  const k = 1 - Math.pow(0.9, dt * 60);
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const i = y * GW + x, u = (x + 0.5) / GW, v = (y + 0.5) / GH;
+    gridP[i] = sampleCPU(presence, u, v); gridMslow[i] += (gridM[i] - gridMslow[i]) * k; gridM[i] = sampleCPU(motion, u, v);
+  }
+}
+
+/* =====================================================================
+   §4 SHARED GL: renderer, full-screen passes, ping-pong buffers, GLSL
+   ===================================================================== */
+const canvas = $('#gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5));
+renderer.autoClear = false;
+const ocam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quadScene = new THREE.Scene(), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)); quadScene.add(quad);
+function pass(mat, target = null) { quad.material = mat; renderer.setRenderTarget(target); renderer.render(quadScene, ocam); }
+const SW = 512, SH = 288;   // simulation buffer size (16:9)
+const FLOAT_OK = renderer.capabilities.isWebGL2 && (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'));
+class PingPong {
+  constructor() {
+    const o = { type: FLOAT_OK ? THREE.HalfFloatType : THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
+    this.a = new THREE.WebGLRenderTarget(SW, SH, o); this.b = new THREE.WebGLRenderTarget(SW, SH, o);
+  }
+  swap() { [this.a, this.b] = [this.b, this.a]; }
+  clear(v) {
+    renderer.setClearColor(new THREE.Color(v, v, v), 1);
+    for (const t of [this.a, this.b]) { renderer.setRenderTarget(t); renderer.clear(); }
+    renderer.setRenderTarget(null); renderer.setClearColor(0x000000, 1);
+  }
+}
+const CU = {   // uniforms shared by every shader
+  uMask: { value: maskTex }, uHom: { value: new THREE.Matrix3() }, uMirror: { value: 1 }, uFlipY: { value: 0 },
+  uTime: { value: 0 }, uAspect: { value: 16 / 9 }, uTexel: { value: new THREE.Vector2(1 / SW, 1 / SH) }, uDt: { value: 1 / 60 },
+};
+const VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+const GLSL = /* glsl */`
+  uniform sampler2D uMask; uniform mat3 uHom; uniform float uMirror, uFlipY, uTime, uAspect, uDt; uniform vec2 uTexel;
+  varying vec2 vUv;
+  float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+  float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1,0)), f.x), mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), f.x), f.y); }
+  float fbm(vec2 p){ float s = 0.0, a = 0.5; for (int i = 0; i < 5; i++){ s += a * noise(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }
+  // output uv (y up) → camera image coords (y down), through mirror/flip and the calibration homography
+  vec2 camUV(vec2 uv){ vec2 o = vec2(uv.x, 1.0 - uv.y); if (uMirror > 0.5) o.x = 1.0 - o.x; if (uFlipY > 0.5) o.y = 1.0 - o.y;
+    vec3 h = uHom * vec3(o, 1.0); return h.xy / h.z; }
+  // x = presence, y = motion (softened over a few camera pixels)
+  vec2 maskAt(vec2 uv){ vec2 c = camUV(uv); if (c.x < 0.0 || c.y < 0.0 || c.x > 1.0 || c.y > 1.0) return vec2(0.0);
+    vec2 t = vec2(1.5 / 192.0, 1.5 / 108.0);
+    return (texture2D(uMask, c).rg * 2.0 + texture2D(uMask, c + vec2(t.x, 0.0)).rg + texture2D(uMask, c - vec2(t.x, 0.0)).rg
+          + texture2D(uMask, c + vec2(0.0, t.y)).rg + texture2D(uMask, c - vec2(0.0, t.y)).rg) / 6.0; }
+  // drifting snowflakes; fall = 1 for wall scenes (falling), 0 for floor (drifting across)
+  float flakes(vec2 p, float fall){ float s = 0.0;
+    for (int k = 0; k < 3; k++){ float fk = float(k), sc = 7.0 + fk * 5.0;
+      vec2 q = p * sc + vec2(uTime * (0.15 + 0.1 * fk) + sin(uTime * 0.3 + fk) * 0.6, uTime * (0.6 + 0.35 * fk) * fall + uTime * 0.12 * (1.0 - fall));
+      vec2 c = floor(q), r = vec2(hash(c), hash(c + 7.7)) * 0.8 + 0.1;
+      float d = length(fract(q) - r); s += smoothstep(0.07 - fk * 0.015, 0.0, d) * (0.9 - fk * 0.25) * step(0.35, hash(c + 3.3)); }
+    return s; }
+`;
+function mat(frag, extra = {}, opts = {}) {
+  return new THREE.ShaderMaterial({ uniforms: { ...CU, ...extra }, vertexShader: VS, fragmentShader: GLSL + frag, depthTest: false, depthWrite: false, ...opts });
+}
+
+/* =====================================================================
+   §5 SOUND — small synthesised bells and ice cracks (no audio files)
+   ===================================================================== */
+let actx = null, master = null, noteTimes = [];
+function audioInit() {
+  try {
+    if (!actx) {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      const comp = actx.createDynamicsCompressor(); master = actx.createGain();
+      master.connect(comp).connect(actx.destination);
+    }
+    actx.resume(); master.gain.value = S.volume;
+  } catch (e) {}
+}
+function canPlay() {
+  if (!S.sound || !actx) return false;
+  const now = performance.now(); noteTimes = noteTimes.filter(t => now - t < 250);
+  if (noteTimes.length >= 6) return false;   // at most ~24 notes a second, so crowds don't get noisy
+  noteTimes.push(now); return true;
+}
+function bell(freq, vel = 0.5) {
+  if (!canPlay()) return;
+  const t = actx.currentTime;
+  [[1, 0.5, 2.2], [2.0, 0.22, 1.3], [2.76, 0.14, 0.9], [5.4, 0.06, 0.5]].forEach(([m, a, len]) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine'; o.frequency.value = freq * m;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(a * vel, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    o.connect(g).connect(master); o.start(t); o.stop(t + len + 0.05);
+  });
+}
+function crackSound(power = 1) {
+  if (!canPlay()) return;
+  const t = actx.currentTime, len = 0.35, buf = actx.createBuffer(1, actx.sampleRate * len, actx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) { const k = i / d.length; d[i] = (Math.random() * 2 - 1) * Math.pow(1 - k, 6) * (Math.random() < 0.05 ? 1 : 0.35); }
+  const src = actx.createBufferSource(), bp = actx.createBiquadFilter(), g = actx.createGain();
+  src.buffer = buf; bp.type = 'bandpass'; bp.frequency.value = 1800 + Math.random() * 1500; bp.Q.value = 0.8;
+  g.gain.value = 0.9 * power; src.connect(bp).connect(g).connect(master); src.start(t);
+  const o = actx.createOscillator(), og = actx.createGain();   // low "thoom" of ice
+  o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.4);
+  og.gain.setValueAtTime(0.35 * power, t); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+  o.connect(og).connect(master); o.start(t); o.stop(t + 0.55);
+}
+
+/* =====================================================================
+   §6 SCENES — each has init(), update(dt), render(). Wall scenes use the
+   camera as a mirror; floor scenes expect a downward camera + calibration.
+   ===================================================================== */
+const SCENES = {};
+
+// ---------- Frosted window ------------------------------------------------
+SCENES.frost = (() => {
+  const pp = new PingPong();
+  const N = 36, lights = Array.from({ length: N }, (_, i) => ({ x: Math.random(), y: 0.08 + Math.random() * 0.8, r: 0.02 + Math.random() * 0.05, h: Math.random(), vx: (Math.random() - 0.5) * 0.004, ph: Math.random() * 6 }));
+  const uLights = { value: lights.map(() => new THREE.Vector4()) };
+  const bgTex = { value: null }, bgMode = { value: 0 }, bgScale = { value: new THREE.Vector2(1, 1) }, bgMirror = { value: 0 };
+  let imageTex = null, videoTex = null;
+  const sim = mat(`
+    uniform sampler2D uPrev; uniform float uRefreeze;
+    void main(){
+      float c = texture2D(uPrev, vUv).r;
+      float n = (texture2D(uPrev, vUv + vec2(uTexel.x, 0.0)).r + texture2D(uPrev, vUv - vec2(uTexel.x, 0.0)).r
+               + texture2D(uPrev, vUv + vec2(0.0, uTexel.y)).r + texture2D(uPrev, vUv - vec2(0.0, uTexel.y)).r) * 0.25;
+      c = mix(c, n, 0.2);
+      c += maskAt(vUv).x * uDt * 6.0;                                   // bodies wipe the glass
+      float above = texture2D(uPrev, vUv + vec2(0.0, uTexel.y * 1.5)).r;  // melt-water runs down a few streaks
+      if (hash(vec2(floor(vUv.x * 170.0), 3.0)) > 0.92) c = max(c, above - uDt * 0.35);
+      c -= uRefreeze * uDt * (0.25 + 0.9 * fbm(vUv * vec2(9.0, 5.0) + 3.0));   // frost creeps back, patchily
+      gl_FragColor = vec4(clamp(c, 0.0, 1.0), 0.0, 0.0, 1.0);
+    }`, { uPrev: { value: null }, uRefreeze: { value: 0.35 } });
+  const view = mat(`
+    uniform sampler2D uClear, uBgTex; uniform float uBgMode, uFrame, uBgMirror; uniform vec4 uLights[${N}]; uniform vec2 uBgScale;
+    vec3 bokeh(vec2 uv, float blur){
+      vec3 col = mix(vec3(0.09, 0.05, 0.06), vec3(0.02, 0.03, 0.08), uv.y);
+      vec2 p = uv * vec2(uAspect, 1.0);
+      for (int i = 0; i < ${N}; i++){ vec4 L = uLights[i]; float r = L.z * (1.0 + blur * 1.8);
+        float d = length(p - L.xy * vec2(uAspect, 1.0));
+        float a = 1.0 - smoothstep(r * (0.75 - 0.6 * blur), r, d);
+        vec3 c = 0.5 + 0.5 * cos(6.2831 * (L.w + vec3(0.0, 0.33, 0.67))); c = mix(c, vec3(1.0, 0.72, 0.38), 0.5);
+        col += c * a * 0.6 / (1.0 + blur * 2.0); }
+      return col; }
+    vec3 backdrop(vec2 uv, float blur){
+      if (uBgMode < 0.5) return bokeh(uv, blur);
+      vec2 t = (uv - 0.5) * uBgScale + 0.5; if (uBgMirror > 0.5) t.x = 1.0 - t.x;
+      float r = blur * 0.014; vec3 s = vec3(0.0);
+      for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) s += texture2D(uBgTex, t + vec2(float(x), float(y)) * r).rgb;
+      return s / 9.0; }
+    void main(){
+      float clear = texture2D(uClear, vUv).r;
+      vec2 p = vUv * vec2(uAspect, 1.0);
+      vec2 w = p * 3.0 + vec2(fbm(p * 2.0), fbm(p * 2.0 + 5.0)) * 1.6;
+      float ridge = pow(1.0 - abs(2.0 * fbm(w * 2.2) - 1.0), 6.0);           // fern-like ice crystals
+      float grain = fbm(p * 45.0);
+      float e = smoothstep(0.0, 0.22, min(min(vUv.x, 1.0 - vUv.x) * uAspect, min(vUv.y, 1.0 - vUv.y)));
+      float frost = 1.0 - smoothstep(0.08, 0.55, clear);
+      frost = max(frost, (1.0 - e) * 0.85 * (1.0 - smoothstep(0.35, 0.95, clear)));   // corners stay frosty longer
+      vec3 sharp = backdrop(vUv, 0.08), soft = backdrop(vUv, 1.0);
+      vec3 frostCol = soft * 0.5 + vec3(0.78, 0.87, 0.96) * (0.16 + 0.6 * ridge + 0.14 * grain);
+      vec2 sc = floor(p * 230.0);
+      float sp = step(0.994, hash(sc)) * (0.5 + 0.5 * sin(uTime * 4.0 + hash(sc + 1.0) * 40.0)) * frost;
+      vec3 col = mix(sharp, frostCol, frost) + sp * 0.9;
+      float rim = smoothstep(0.06, 0.22, clear) * (1.0 - smoothstep(0.22, 0.5, clear));
+      col += rim * vec3(0.22, 0.3, 0.38) * (0.6 + 0.4 * noise(p * 30.0));          // wet edge where frost melts
+      if (uFrame > 0.5){
+        float bw = 0.014, ob = 0.03;
+        float bar = max(step(abs(vUv.x - 0.5) * uAspect, bw), step(abs(vUv.y - 0.5), bw));
+        bar = max(bar, step(min(min(vUv.x, 1.0 - vUv.x) * uAspect, min(vUv.y, 1.0 - vUv.y)), ob));
+        vec3 wood = vec3(0.17, 0.09, 0.05) * (0.75 + 0.5 * noise(vec2(vUv.x * 3.0, vUv.y * 160.0)));
+        col = mix(col, wood, bar);
+      }
+      gl_FragColor = vec4(col, 1.0);
+    }`, { uClear: { value: null }, uBgTex: bgTex, uBgMode: bgMode, uFrame: { value: 1 }, uLights, uBgScale: bgScale, uBgMirror: bgMirror });
+  function coverScale(w, h) {   // fit a picture to cover the screen
+    const ar = w / h, sa = CU.uAspect.value;
+    bgScale.value.set(ar > sa ? sa / ar : 1, ar > sa ? 1 : ar / sa);
+  }
+  return {
+    init() { pp.clear(0); },
+    setImage(tex, w, h) { imageTex = tex; coverScale(w, h); },
+    update(dt) {
+      for (const L of lights) { L.x += L.vx * dt; if (L.x < -0.1) L.x = 1.1; if (L.x > 1.1) L.x = -0.1; }
+      lights.forEach((L, i) => uLights.value[i].set(L.x, L.y, L.r * (0.9 + 0.1 * Math.sin(CU.uTime.value * 1.5 + L.ph)), L.h));
+      sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uRefreeze.value = S.frost.refreeze;
+      pass(sim, pp.b); pp.swap();
+      // backdrop source
+      if (S.frost.bg === 'camera' && live) {
+        if (!videoTex) videoTex = new THREE.VideoTexture(video);
+        bgTex.value = videoTex; bgMode.value = 1; bgMirror.value = S.mirror ? 1 : 0; coverScale(video.videoWidth || 16, video.videoHeight || 9);
+      } else if (S.frost.bg === 'image' && imageTex) { bgTex.value = imageTex; bgMode.value = 1; bgMirror.value = 0; }
+      else bgMode.value = 0;
+    },
+    render() { view.uniforms.uClear.value = pp.a.texture; view.uniforms.uFrame.value = S.frost.frame ? 1 : 0; pass(view); },
+  };
+})();
+
+// ---------- Aurora ---------------------------------------------------------
+SCENES.aurora = (() => {
+  const pp = new PingPong();
+  const sim = mat(`
+    uniform sampler2D uPrev; uniform float uTrail;
+    void main(){
+      vec2 flow = vec2((noise(vUv * 4.0 + uTime * 0.2) - 0.5) * 0.004, 0.0032) * uDt * 60.0;   // trails rise and sway
+      float t = texture2D(uPrev, vUv - flow).r * pow(mix(0.95, 0.996, uTrail), uDt * 60.0);
+      vec2 m = maskAt(vUv);
+      t += (m.y * 0.16 + m.x * 0.006) * uDt * 60.0;
+      gl_FragColor = vec4(min(t, 1.6), 0.0, 0.0, 1.0);
+    }`, { uPrev: { value: null }, uTrail: { value: 0.65 } });
+  const view = mat(`
+    uniform sampler2D uTrailTex; uniform float uSil, uGain;
+    void main(){
+      vec2 p = vUv * vec2(uAspect, 1.0);
+      vec3 col = mix(vec3(0.0, 0.01, 0.03), vec3(0.01, 0.04, 0.1), vUv.y);
+      vec2 sg = floor(p * 130.0);
+      col += step(0.996, hash(sg)) * (0.55 + 0.45 * sin(uTime * 3.0 + hash(sg + 1.0) * 40.0)) * vec3(0.85, 0.9, 1.0) * smoothstep(0.25, 0.7, vUv.y);
+      float x = p.x;
+      float cy = 0.64 + 0.12 * fbm(vec2(x * 1.2 + uTime * 0.03, uTime * 0.05));
+      float band = exp(-pow((vUv.y - cy) / 0.17, 2.0));
+      float rays = 0.5 + 0.5 * noise(vec2(x * 34.0 + fbm(vec2(x * 2.0, uTime * 0.1)) * 7.0, uTime * 0.35));
+      float tr = texture2D(uTrailTex, vUv).r;
+      float I = (band * 0.32 + tr * 1.35) * rays * uGain;
+      vec3 aur = mix(vec3(0.1, 1.0, 0.45), vec3(0.2, 0.65, 1.0), smoothstep(0.3, 0.85, vUv.y + tr * 0.1));
+      aur = mix(aur, vec3(0.85, 0.3, 1.0), smoothstep(0.78, 1.05, vUv.y + tr * 0.2));
+      col += aur * I;
+      // snowy hills and a row of pines
+      float hill = 0.1 + 0.05 * fbm(vec2(x * 1.5, 2.0));
+      float cell = floor(x * 14.0), fx = fract(x * 14.0), th = 0.05 + 0.07 * hash(vec2(cell, 9.0));
+      float tree = hill + th * (1.0 - abs(fx - 0.5) * 2.0) * step(0.35, hash(vec2(cell, 4.0)));
+      if (vUv.y < max(hill, tree)) col = vec3(0.004, 0.01, 0.02) + aur * I * 0.06;
+      if (vUv.y < hill) col += vec3(0.05, 0.07, 0.1) * (1.0 - vUv.y / hill) + aur * 0.08 * (band * 0.3 + tr);
+      if (uSil > 0.5){ float s = maskAt(vUv).x; col = mix(col, vec3(0.0), s * 0.88); }
+      gl_FragColor = vec4(col, 1.0);
+    }`, { uTrailTex: { value: null }, uSil: { value: 1 }, uGain: { value: 1 } });
+  return {
+    init() { pp.clear(0); },
+    update() { sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uTrail.value = S.aurora.trail; pass(sim, pp.b); pp.swap(); },
+    render() { view.uniforms.uTrailTex.value = pp.a.texture; view.uniforms.uSil.value = S.aurora.silhouettes ? 1 : 0; view.uniforms.uGain.value = S.aurora.gain; pass(view); },
+  };
+})();
+
+// ---------- Light conductor ------------------------------------------------
+SCENES.lights = (() => {
+  const PALETTES = {
+    classic: ['#ff3b30', '#35d05a', '#ffcc33', '#3d7bff', '#ff8a2a'],
+    warm: ['#ffd49a', '#ffc277', '#ffe2b5'],
+    ice: ['#bfe8ff', '#7cc8ff', '#ffffff', '#9fdcff'],
+    candy: ['#ff2b3a', '#ffffff'],
+  };
+  const SCALE = [0, 2, 4, 7, 9];   // major pentatonic: anything sounds nice together
+  const scene = new THREE.Scene();
+  let bulbs = [], geo = null, points = null, wires = [];
+  const bgMat = mat(`void main(){ vec3 c = mix(vec3(0.0, 0.0, 0.01), vec3(0.02, 0.03, 0.07), vUv.y);
+    c += flakes(vUv * vec2(uAspect, 1.0), 1.0) * 0.35; gl_FragColor = vec4(c, 1.0); }`);
+  const ptMat = new THREE.ShaderMaterial({
+    uniforms: { uSize: { value: 30 }, uTime: CU.uTime },
+    vertexShader: `attribute float aE; attribute vec3 aC; attribute float aSeed; uniform float uSize; uniform float uTime;
+      varying float vE; varying vec3 vC;
+      void main(){ vE = aE; vC = aC; gl_Position = vec4(position.xy, 0.0, 1.0);
+        float tw = 0.85 + 0.15 * sin(uTime * 2.0 + aSeed * 30.0);
+        gl_PointSize = uSize * (0.55 + 1.6 * aE) * tw; }`,
+    fragmentShader: `varying float vE; varying vec3 vC;
+      void main(){ float d = length(gl_PointCoord - 0.5);
+        float core = smoothstep(0.14, 0.05, d), glow = exp(-d * d * 22.0);
+        vec3 c = vC * (glow * (0.12 + 1.1 * vE) + core * (0.35 + 0.9 * vE)) + vec3(1.0) * core * vE * 0.5;
+        gl_FragColor = vec4(c, 1.0); }`,
+    blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true,
+  });
+  const wireMat = new THREE.LineBasicMaterial({ color: 0x17301f });
+  function build() {
+    scene.clear(); wires.forEach(w => w.geometry.dispose()); wires = []; geo?.dispose();
+    const rows = S.lights.rows, per = S.lights.perRow, pal = PALETTES[S.lights.palette] || PALETTES.classic;
+    bulbs = [];
+    for (let r = 0; r < rows; r++) {
+      const y0 = rows === 1 ? 0.6 : 0.86 - r * (0.66 / (rows - 1)), sag = 0.05 + 0.02 * (r % 2);
+      const yAt = x => y0 - sag * (1 - (2 * x - 1) ** 2);
+      const pts = []; for (let i = 0; i <= 60; i++) { const x = i / 60; pts.push(new THREE.Vector3(x * 2 - 1, yAt(x) * 2 - 1, 0)); }
+      const w = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), wireMat); wires.push(w); scene.add(w);
+      for (let i = 0; i < per; i++) {
+        const x = (i + 0.5) / per;
+        bulbs.push({ x, y: yAt(x) - 0.012, e: 0, cool: 0, row: r, col: i, c: new THREE.Color(pal[(i + r * 2) % pal.length]) });
+      }
+    }
+    geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bulbs.flatMap(b => [b.x * 2 - 1, b.y * 2 - 1, 0])), 3));
+    geo.setAttribute('aE', new THREE.BufferAttribute(new Float32Array(bulbs.length), 1));
+    geo.setAttribute('aC', new THREE.BufferAttribute(new Float32Array(bulbs.flatMap(b => [b.c.r, b.c.g, b.c.b])), 3));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(new Float32Array(bulbs.map(() => Math.random())), 1));
+    points = new THREE.Points(geo, ptMat); points.frustumCulled = false; scene.add(points);
+  }
+  let idleT = 0;
+  return {
+    init() { build(); },
+    rebuild: build,
+    update(dt) {
+      const decay = Math.pow(0.12, dt), aE = geo.attributes.aE.array, rows = S.lights.rows;
+      let anyone = false;
+      bulbs.forEach((b, i) => {
+        b.cool -= dt;
+        const u = b.x, v = 1 - b.y, d = 0.012;
+        let m = 0, p = 0;
+        for (const [ox, oy] of [[0, 0], [d, 0], [-d, 0], [0, d], [0, -d]]) { m = Math.max(m, sampleCPU(motion, u + ox, v + oy)); p = Math.max(p, sampleCPU(presence, u + ox, v + oy)); }
+        if (p > 0.3) anyone = true;
+        if (m > 0.4 && b.cool <= 0) {
+          b.e = 1; b.cool = 0.35;
+          const deg = Math.floor(b.col / S.lights.perRow * 12) + (rows - 1 - b.row) * 2;   // left→right rises, higher strands higher
+          bell(196 * Math.pow(2, (SCALE[deg % 5] + 12 * Math.floor(deg / 5)) / 12), 0.35 + 0.3 * m);
+        }
+        b.e = Math.max(b.e * decay, p * 0.25);
+        aE[i] = b.e;
+      });
+      // idle sparkle so the strands look alive with nobody around
+      idleT -= dt;
+      if (!anyone && idleT <= 0 && bulbs.length) { const b = bulbs[(Math.random() * bulbs.length) | 0]; b.e = Math.max(b.e, 0.6); idleT = 0.25; }
+      geo.attributes.aE.needsUpdate = true;
+      ptMat.uniforms.uSize.value = renderer.domElement.height * 0.07;
+    },
+    render() { pass(bgMat); renderer.setRenderTarget(null); renderer.render(scene, ocam); },
+  };
+})();
+
+// ---------- Frozen pond (floor) --------------------------------------------
+SCENES.pond = (() => {
+  const MAXF = 16, CW = 1024, CH = 576;
+  const crackCan = document.createElement('canvas'); crackCan.width = CW; crackCan.height = CH;
+  const cctx = crackCan.getContext('2d');
+  const crackTex = new THREE.CanvasTexture(crackCan); crackTex.minFilter = THREE.LinearFilter;
+  const uFish = { value: Array.from({ length: MAXF }, () => new THREE.Vector4()) }, uFishB = { value: Array.from({ length: MAXF }, () => new THREE.Vector4()) }, uN = { value: 0 };
+  let fish = [];
+  const cool = new Float32Array(GW * GH); let lastCrack = 0;
+  const view = mat(`
+    uniform vec4 uFish[${MAXF}]; uniform vec4 uFishB[${MAXF}]; uniform float uN; uniform sampler2D uCrack;
+    vec4 koi(vec2 p, vec4 F, vec4 B, float blur){
+      vec2 d = p - F.xy * vec2(uAspect, 1.0); float c = cos(-F.z), s = sin(-F.z);
+      vec2 q = vec2(c * d.x - s * d.y, s * d.x + c * d.y) / F.w;            // fish space: head toward +x
+      q.y += sin(q.x * 3.0 - B.y) * 0.12 * smoothstep(0.5, -1.2, q.x);       // swimming wiggle
+      float body = smoothstep(1.0 + blur, 1.0 - blur, length(q / vec2(1.0, 0.33)));
+      vec2 tq = q - vec2(-1.15, 0.0);
+      float tail = smoothstep(0.12 + blur * 0.3, 0.0, abs(tq.y) - max(0.0, -tq.x) * 0.55) * step(tq.x, 0.0) * step(-0.45, tq.x);
+      float a = max(body, tail * 0.85);
+      float spots = smoothstep(0.45, 0.6, noise(q * 2.2 + B.x * 13.0));
+      vec3 col = mix(vec3(1.0, 0.42, 0.08), vec3(1.0, 0.95, 0.9), spots);
+      col = mix(col, vec3(0.08, 0.06, 0.05), step(0.82, noise(q * 3.0 + B.x * 7.0)) * 0.7);
+      return vec4(col, a); }
+    void main(){
+      vec2 p = vUv * vec2(uAspect, 1.0);
+      vec3 col = mix(vec3(0.005, 0.05, 0.08), vec3(0.03, 0.13, 0.17), fbm(p * 2.0 + uTime * 0.02));
+      // fish shadows, then fish, softened by the ice
+      for (int i = 0; i < ${MAXF}; i++){ if (float(i) >= uN) break;
+        vec4 sh = koi(p - vec2(0.012, -0.012), uFish[i], uFishB[i], 0.5); col *= 1.0 - sh.a * 0.45; }
+      for (int i = 0; i < ${MAXF}; i++){ if (float(i) >= uN) break;
+        vec4 k = koi(p, uFish[i], uFishB[i], 0.18); col = mix(col, k.rgb * 0.7, k.a * 0.85); }
+      // the ice: milky layer, streaks, frost patches, trapped bubbles
+      float frostPatch = smoothstep(0.45, 0.78, fbm(p * 2.6 + 7.0));
+      float streak = fbm(vec2(p.x * 18.0 + p.y * 4.0, p.y * 1.5));
+      col = mix(col, vec3(0.6, 0.78, 0.88), 0.16 + 0.32 * frostPatch + 0.08 * streak);
+      vec2 bc = floor(p * 40.0); vec2 br = vec2(hash(bc), hash(bc + 3.1)) * 0.7 + 0.15;
+      float bub = smoothstep(0.07, 0.03, length(fract(p * 40.0) - br)) * step(0.93, hash(bc + 9.0));
+      col += bub * vec3(0.35, 0.45, 0.5);
+      vec4 cr = texture2D(uCrack, vUv);
+      float crack = cr.r * cr.a;
+      col = mix(col, vec3(0.9, 0.97, 1.0), clamp(crack * 1.2, 0.0, 1.0));
+      col += vec3(0.05, 0.07, 0.09) * smoothstep(0.55, 1.0, noise(p * 1.3 + uTime * 0.04));   // slow sheen
+      float edge = min(min(vUv.x, 1.0 - vUv.x) * uAspect, min(vUv.y, 1.0 - vUv.y));
+      col = mix(vec3(0.85, 0.9, 0.97) * (0.8 + 0.2 * fbm(p * 10.0)), col, smoothstep(0.02, 0.09, edge + 0.03 * fbm(p * 6.0)));   // snowy bank
+      gl_FragColor = vec4(col, 1.0);
+    }`, { uFish, uFishB, uN, uCrack: { value: crackTex } });
+  function spawn(n) {
+    fish = Array.from({ length: n }, () => ({ x: 0.2 + Math.random() * 0.6, y: 0.2 + Math.random() * 0.6, a: Math.random() * 6.28, sp: 0.04, size: 0.035 + Math.random() * 0.03, seed: Math.random(), ph: Math.random() * 6 }));
+  }
+  function crackAt(u, v, power) {   // u,v in output image coords (v down)
+    const x0 = u * CW, y0 = v * CH;
+    cctx.save(); cctx.strokeStyle = '#fff'; cctx.lineCap = 'round'; cctx.shadowColor = 'rgba(200,235,255,.9)'; cctx.shadowBlur = 6;
+    const branches = 5 + ((Math.random() * 4) | 0);
+    const walk = (x, y, ang, len, width, depth) => {
+      cctx.lineWidth = width; cctx.beginPath(); cctx.moveTo(x, y);
+      for (let s = 0; s < len; s++) {
+        ang += (Math.random() - 0.5) * 0.7; const step = 6 + Math.random() * 14;
+        x += Math.cos(ang) * step; y += Math.sin(ang) * step; cctx.lineTo(x, y);
+        if (depth < 2 && Math.random() < 0.18) { cctx.stroke(); walk(x, y, ang + (Math.random() < 0.5 ? -1 : 1) * (0.5 + Math.random() * 0.6), len * 0.5, width * 0.6, depth + 1); cctx.lineWidth = width; cctx.beginPath(); cctx.moveTo(x, y); }
+      }
+      cctx.stroke();
+    };
+    for (let b = 0; b < branches; b++) walk(x0, y0, (b / branches) * Math.PI * 2 + Math.random() * 0.5, (6 + Math.random() * 8) * power, 2.6, 0);
+    cctx.lineWidth = 1.4; cctx.beginPath(); cctx.arc(x0, y0, 10 + Math.random() * 8, 0, Math.PI * 2); cctx.stroke();
+    cctx.restore(); crackTex.needsUpdate = true;
+    crackSound(Math.min(1, power));
+  }
+  return {
+    init() { cctx.clearRect(0, 0, CW, CH); crackTex.needsUpdate = true; spawn(S.pond.fish); },
+    respawn() { spawn(S.pond.fish); },
+    update(dt) {
+      // heal cracks slowly
+      cctx.globalCompositeOperation = 'destination-out'; cctx.fillStyle = `rgba(0,0,0,${Math.min(1, 0.008 * S.pond.heal * dt * 60)})`;
+      cctx.fillRect(0, 0, CW, CH); cctx.globalCompositeOperation = 'source-over'; crackTex.needsUpdate = true;
+      // stomps: a burst of motion where things were calm → crack
+      // A stomp = a sudden burst of movement over a foot-sized patch (several neighbouring cells), where it was calm.
+      const now = performance.now(), thr = S.pond.stomp;
+      let best = -1, bestScore = 0;
+      for (let i = 0; i < GW * GH; i++) cool[i] = Math.max(0, cool[i] - dt);
+      for (let gy = 1; gy < GH - 1; gy++) for (let gx = 1; gx < GW - 1; gx++) {
+        const i = gy * GW + gx; if (cool[i] > 0) continue;
+        let burst = 0;
+        for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) { const j = i + y * GW + x; if (gridM[j] > thr + 0.15 && gridMslow[j] < thr * 0.5) burst++; }
+        if (burst >= 6 && burst > bestScore) { bestScore = burst; best = i; }
+      }
+      if (best >= 0 && now - lastCrack > 900) {
+        const gx = best % GW, gy = (best / GW) | 0;
+        crackAt((gx + 0.5) / GW, (gy + 0.5) / GH, 0.55 + bestScore * 0.05); lastCrack = now;
+        for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) { const j = (gy + y) * GW + gx + x; if (gx + x >= 0 && gx + x < GW && j >= 0 && j < cool.length) cool[j] = 2.0; }
+      }
+      // fish: wander, school loosely, dart away from feet
+      const A = CU.uAspect.value;
+      for (const f of fish) {
+        let fx = Math.cos(f.a), fy = Math.sin(f.a), ax = 0, ay = 0, scared = 0;
+        const gx0 = Math.floor(f.x * GW), gy0 = Math.floor((1 - f.y) * GH);
+        for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) {
+          const gx = gx0 + x, gy = gy0 + y; if (gx < 0 || gy < 0 || gx >= GW || gy >= GH) continue;
+          const p = gridP[gy * GW + gx]; if (p < 0.2) continue;
+          const dx = f.x - (gx + 0.5) / GW, dy = f.y - (1 - (gy + 0.5) / GH), d2 = dx * dx * A * A + dy * dy + 1e-4;
+          ax += dx * p / d2; ay += dy * p / d2; scared = Math.max(scared, p * Math.exp(-d2 * 60));
+        }
+        for (const o of fish) if (o !== f) { const dx = f.x - o.x, dy = f.y - o.y, d2 = dx * dx * A * A + dy * dy; if (d2 < 0.004) { ax += dx * 0.02 / (d2 + 1e-4); ay += dy * 0.02 / (d2 + 1e-4); } }
+        const m = 0.12;   // keep away from the snowy bank
+        if (f.x < m) ax += (m - f.x) * 8; if (f.x > 1 - m) ax -= (f.x - 1 + m) * 8;
+        if (f.y < m) ay += (m - f.y) * 8; if (f.y > 1 - m) ay -= (f.y - 1 + m) * 8;
+        const wander = (Math.sin(CU.uTime.value * 0.4 + f.seed * 20) * 0.9);
+        const want = Math.atan2(fy + ay * 0.02, fx + ax * 0.02);
+        let da = want - f.a; da = Math.atan2(Math.sin(da), Math.cos(da));
+        f.a += (da * (2 + scared * 8) + wander * 0.6) * dt;
+        f.sp += ((0.035 + scared * 0.45) - f.sp) * Math.min(1, dt * 4);
+        f.x += Math.cos(f.a) * f.sp * dt / A; f.y += Math.sin(f.a) * f.sp * dt;
+        f.ph += dt * (4 + f.sp * 60);
+      }
+      uN.value = fish.length;
+      fish.forEach((f, i) => { uFish.value[i].set(f.x, f.y, f.a, f.size); uFishB.value[i].set(f.seed, f.ph, 0, 0); });
+    },
+    render() { pass(view); },
+  };
+})();
+
+// ---------- Fresh snow (floor) --------------------------------------------
+SCENES.snow = (() => {
+  const pp = new PingPong();
+  const sim = mat(`
+    uniform sampler2D uPrev; uniform float uRefill;
+    void main(){
+      float d = texture2D(uPrev, vUv).r;
+      float n = (texture2D(uPrev, vUv + vec2(uTexel.x, 0.0)).r + texture2D(uPrev, vUv - vec2(uTexel.x, 0.0)).r
+               + texture2D(uPrev, vUv + vec2(0.0, uTexel.y)).r + texture2D(uPrev, vUv - vec2(0.0, uTexel.y)).r) * 0.25;
+      d = mix(d, n, 0.04);                                  // edges of prints soften as snow settles
+      d = min(1.0, d + uRefill * uDt * 0.06);               // new snow slowly fills them
+      d = min(d, 1.0 - maskAt(vUv).x * 0.7);                // anything on the floor packs the snow down
+      gl_FragColor = vec4(d, 0.0, 0.0, 1.0);
+    }`, { uPrev: { value: null }, uRefill: { value: 0.25 } });
+  const view = mat(`
+    uniform sampler2D uDepth; uniform float uFlakes;
+    void main(){
+      float d = texture2D(uDepth, vUv).r;
+      float dx = texture2D(uDepth, vUv + vec2(uTexel.x * 1.5, 0.0)).r - texture2D(uDepth, vUv - vec2(uTexel.x * 1.5, 0.0)).r;
+      float dy = texture2D(uDepth, vUv + vec2(0.0, uTexel.y * 1.5)).r - texture2D(uDepth, vUv - vec2(0.0, uTexel.y * 1.5)).r;
+      vec2 p = vUv * vec2(uAspect, 1.0);
+      float micro = fbm(p * 22.0) * 0.06 + fbm(p * 3.0) * 0.05;
+      vec3 n = normalize(vec3(-dx * 7.0, -dy * 7.0, 1.0)), L = normalize(vec3(-0.55, 0.55, 0.62));
+      float diff = clamp(dot(n, L), 0.0, 1.0);
+      vec3 snow = mix(vec3(0.5, 0.62, 0.84), vec3(1.0), clamp(diff * 0.95 + micro, 0.0, 1.0));
+      snow *= 0.78 + 0.22 * d;                               // packed snow is greyer and bluer
+      vec3 ground = vec3(0.13, 0.14, 0.16) * (0.75 + 0.5 * fbm(p * 7.0));
+      vec3 col = mix(ground, snow, smoothstep(0.04, 0.3, d));
+      vec2 sc = floor(p * 320.0);
+      col += step(0.997, hash(sc)) * (0.5 + 0.5 * sin(uTime * 4.0 + hash(sc + 2.0) * 30.0)) * smoothstep(0.75, 1.0, d) * 0.9;   // glints
+      if (uFlakes > 0.5) col += flakes(p, 0.0) * 0.55;
+      gl_FragColor = vec4(col, 1.0);
+    }`, { uDepth: { value: null }, uFlakes: { value: 1 } });
+  return {
+    init() { pp.clear(1); },
+    update() { sim.uniforms.uPrev.value = pp.a.texture; sim.uniforms.uRefill.value = S.snow.refill; pass(sim, pp.b); pp.swap(); },
+    render() { view.uniforms.uDepth.value = pp.a.texture; view.uniforms.uFlakes.value = S.snow.flakes ? 1 : 0; pass(view); },
+  };
+})();
+
+/* =====================================================================
+   §7 SETTINGS → SCENE, CALIBRATION, DETECTION VIEW, MAIN LOOP
+   ===================================================================== */
+const sceneMeta = () => SCENE_LIST.find(s => s.id === S.scene) || SCENE_LIST[0];
+let sceneStart = performance.now();
+function switchScene(id) {
+  if (!SCENES[id]) return;
+  const oldGroup = sceneMeta().group;
+  S.scene = id; save(); SCENES[id].init(); sceneStart = performance.now(); syncUI();
+  if (demo && sceneMeta().group !== oldGroup) bgReady = false;
+  hint(sceneMeta().name + ' — ' + sceneMeta().tip);
+}
+function onSetting(k) {
+  if (k === '*' || k === 'mirror') CU.uMirror.value = S.mirror ? 1 : 0;
+  if (k === '*' || k === 'flipY') CU.uFlipY.value = S.flipY ? 1 : 0;
+  if (k === '*' || k === 'volume') { if (master) master.gain.value = S.volume; }
+  if (k === '*' || k === 'pip') $('#pip').style.display = S.pip ? 'block' : 'none';
+  if (k === '*') updateHom();
+  if (k.startsWith('lights.') && S.scene === 'lights') SCENES.lights.rebuild();
+  if (k === 'pond.fish') SCENES.pond.respawn();
+  if (k === 'frost.bg' && S.frost.bg === 'image') $('#bgFile').click();
+  if (k === 'frost.bg' && S.frost.bg === 'camera' && !live) hint('Start the camera to see yourself behind the glass');
+}
+function loadBgImage(file) {
+  const img = new Image(); img.onload = () => {
+    const t = new THREE.Texture(img); t.needsUpdate = true; t.minFilter = THREE.LinearFilter; t.flipY = true;
+    SCENES.frost.setImage(t, img.width, img.height); setSetting('frost.bg', 'image');
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+// --- Calibration overlay -----------------------------------------------------
+const calib = $('#calib'), cv = $('#calibView'), cvx = cv.getContext('2d');
+let viewRect = { x: 0, y: 0, w: 1, h: 1 };
+function openCalib() {
+  if (!live && !demo) { hint('Start the camera first'); return; }
+  if (S.mirror) { S.mirror = false; onSetting('mirror'); syncUI(); save(); hint('Mirror turned off for calibrated setups'); }
+  calib.classList.add('show'); drawCalib();
+}
+function drawCalib() {
+  cv.width = innerWidth; cv.height = innerHeight;
+  const src = live ? video : inCan, sw = live ? video.videoWidth : IW, sh = live ? video.videoHeight : IH;
+  const sc = Math.min(cv.width / sw, cv.height / sh); viewRect = { w: sw * sc, h: sh * sc, x: (cv.width - sw * sc) / 2, y: (cv.height - sh * sc) / 2 };
+  cvx.fillStyle = '#000'; cvx.fillRect(0, 0, cv.width, cv.height);
+  cvx.drawImage(src, viewRect.x, viewRect.y, viewRect.w, viewRect.h);
+  const P = S.corners.map(([u, v]) => [viewRect.x + u * viewRect.w, viewRect.y + v * viewRect.h]);
+  cvx.strokeStyle = '#ffcf7a'; cvx.lineWidth = 2; cvx.beginPath(); P.forEach(([x, y], i) => i ? cvx.lineTo(x, y) : cvx.moveTo(x, y)); cvx.closePath(); cvx.stroke();
+  placeHandles();
+}
+function placeHandles() {
+  $$('.handle').forEach(h => { const [u, v] = S.corners[+h.dataset.i]; h.style.left = viewRect.x + u * viewRect.w + 'px'; h.style.top = viewRect.y + v * viewRect.h + 'px'; });
+}
+$$('.handle').forEach(h => {
+  h.addEventListener('pointerdown', e => {
+    h.setPointerCapture(e.pointerId);
+    const move = ev => {
+      const u = Math.min(1, Math.max(0, (ev.clientX - viewRect.x) / viewRect.w)), v = Math.min(1, Math.max(0, (ev.clientY - viewRect.y) / viewRect.h));
+      S.corners[+h.dataset.i] = [u, v]; updateHom(); placeHandles();
+    };
+    const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); save(); };
+    h.addEventListener('pointermove', move); h.addEventListener('pointerup', up);
+  });
+});
+$('#calibReset').onclick = () => { S.corners = structuredClone(DEFAULTS.corners); updateHom(); placeHandles(); save(); };
+$('#calibDone').onclick = () => { calib.classList.remove('show'); relearn(); };
+
+// --- Detection view (picture-in-picture) -------------------------------------
+const pip = $('#pip'), pctx = pip.getContext('2d'), pimg = pctx.createImageData(IW, IH);
+function drawPip() {
+  const d = pimg.data, src = ictx.getImageData(0, 0, IW, IH).data;
+  for (let i = 0, j = 0; i < IW * IH; i++, j += 4) {
+    const gy = src[j] * 0.3, p = presence[i], m = motion[i];
+    d[j] = gy * (1 - p) + 255 * p; d[j + 1] = gy * (1 - p) + 230 * m; d[j + 2] = gy * (1 - p) + 255 * m; d[j + 3] = 255;
+  }
+  pctx.putImageData(pimg, 0, 0);
+}
+
+// --- Main loop -----------------------------------------------------------------
+function resize() { renderer.setSize(innerWidth, innerHeight, false); CU.uAspect.value = innerWidth / innerHeight; }
+addEventListener('resize', resize);
+let last = performance.now(), fpsN = 0, fpsT = 0, fps = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  fpsN++; fpsT += dt; if (fpsT > 0.5) { fps = Math.round(fpsN / fpsT); fpsN = 0; fpsT = 0; }
+  const t = now / 1000; CU.uTime.value = t; CU.uDt.value = dt;
+  processInput(dt, t);
+  updateGrid(dt);
+  const sc = SCENES[S.scene];
+  sc.update(dt); renderer.setRenderTarget(null); renderer.clear(); sc.render();
+  if (S.pip && haveFrame) drawPip();
+  if (calib.classList.contains('show')) drawCalib();
+  // attract mode: rotate through scenes of the same group
+  const cyc = +S.cycle;
+  if (cyc > 0 && now - sceneStart > cyc * 60000) {
+    const grp = SCENE_LIST.filter(s => s.group === sceneMeta().group), i = grp.findIndex(s => s.id === S.scene);
+    switchScene(grp[(i + 1) % grp.length].id);
+  }
+  if (live || demo) {
+    let p = 0; for (let i = 0; i < gridP.length; i++) p += gridP[i];
+    setStatus(`${demo ? 'Demo' : 'Live'} · ${fps} fps · ${sceneMeta().name} · ${Math.round(p / gridP.length * 100)}% occupied`, demo ? 'warn' : 'ok');
+  }
+}
+
+function startDemo() {
+  demo = true; live = false; bgReady = false; $('#start').classList.add('gone');
+  audioInit(); hint('Demo — synthetic people, no camera', 3000);
+}
+$('#startCam').onclick = async () => {
+  $('#wwErr').textContent = ''; $('#startCam').disabled = true; $('#startCam').textContent = 'Starting…';
+  audioInit();
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('This page cannot use the camera here (it needs https:// or the launcher).');
+    await startCamera();
+    $('#start').classList.add('gone');
+    hint('Step out of view for a moment while it learns the empty scene', 4000);
+  } catch (e) {
+    console.error(e);
+    $('#wwErr').textContent = (e.name === 'NotAllowedError' ? 'Camera permission was denied.' : (e.message || String(e))) + ' You can still try the demo.';
+    $('#startCam').disabled = false; $('#startCam').textContent = 'Try camera again';
+  }
+};
+$('#startDemo').onclick = startDemo;
+
+// URL shortcuts for kiosks: #frost #aurora #lights #pond #snow, add -demo for the camera-free loop (e.g. #snow-demo)
+const hashScene = SCENE_LIST.find(s => location.hash.includes(s.id));
+if (hashScene) S.scene = hashScene.id;
+bindUI(); resize(); onSetting('*'); syncUI();
+SCENES[S.scene].init();
+togglePanel(innerWidth >= 700);
+if (/demo/.test(location.hash)) startDemo();
+requestAnimationFrame(frame);
+window.ww = { S, SCENES, switchScene, renderer };
+</script>
+</body>
+</html>
