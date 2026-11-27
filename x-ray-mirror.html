@@ -1,0 +1,1571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>X-Ray Mirror</title>
+<!--
+  X-RAY MIRROR — real-time anatomical overlay mirror
+  ------------------------------------------------------------------
+  Single-file web app. Open in Chrome/Edge (double-click works) or host on any
+  static web server (HTTPS or localhost is required for the webcam).
+
+  Privacy: the webcam stream is processed only in this browser tab. Nothing is
+  uploaded. The only network requests are for code + ML model files
+  (three.js, MediaPipe, and the two .task model files). To run fully offline,
+  host those files yourself and override the URLs before this page's module
+  runs, e.g.:
+      <script>window.XRAY_CONFIG = { faceModel: 'models/face_landmarker.task', ... }</script>
+
+  Code map (search for the "§" markers):
+    §1 Config & settings      §6 Hand bone rig
+    §2 UI wiring              §7 Tracking (MediaPipe) & pose solving
+    §3 Three.js scene         §8 Labels, lens, debug overlay
+    §4 Material styles        §9 BodyParts3D importer
+    §5 Procedural anatomy     §10 Main loop & startup
+-->
+<!-- Real anatomy (BodyParts3D, CC BY 4.0). Optional: without it the app uses its simplified built-in models. -->
+<script src="x-ray-anatomy-pack.js"></script>
+<script>
+  // Where the code libraries come from. Served by the launcher (http://localhost): the bundled copies
+  // in ./vendor (works offline). Opened straight from disk (file://): browsers block local modules,
+  // so fall back to the online CDN copies.
+  window.XRAY_LOCAL = location.protocol.startsWith('http');
+  (function () {
+    var cdn = 'https://cdn.jsdelivr.net/npm/three@0.187.0/';
+    var map = XRAY_LOCAL
+      ? { three: './vendor/three/build/three.module.js', 'three/addons/': './vendor/three/addons/' }
+      : { three: cdn + 'build/three.module.js', 'three/addons/': cdn + 'examples/jsm/' };
+    var el = document.createElement('script'); el.type = 'importmap';
+    el.textContent = JSON.stringify({ imports: map });
+    document.currentScript.after(el);
+  })();
+</script>
+<style>
+  :root{
+    --bg:#06080b; --panel:rgba(13,16,21,.9); --line:#202833; --line2:#2b3542;
+    --text:#d9dfe7; --muted:#7f8a98; --accent:#4fd1ff; --accent2:#9b8cff;
+    --skull:#ece5d2; --brain:#ff9fb4; --muscle:#ff7a6e; --hand:#cfe7ff;
+    --font: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.4 var(--font);overflow:hidden}
+  button,select,input{font:inherit;color:inherit}
+
+  /* ---------- Stage: video + GL canvas + debug canvas share one box ---------- */
+  #viewport{position:fixed;inset:0;overflow:hidden;
+    background:radial-gradient(ellipse at 50% 40%,#111821 0%,#06080b 70%)}
+  #stage{position:absolute;left:0;top:0;transform-origin:0 0}
+  #stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+  #stage video{object-fit:fill}
+  #stage.mirror video,#stage.mirror canvas{transform:scaleX(-1)}
+  #labels{position:absolute;inset:0;pointer-events:none}
+  #demoGrid{position:absolute;inset:0;opacity:.35;
+    background-image:linear-gradient(#18222e 1px,transparent 1px),linear-gradient(90deg,#18222e 1px,transparent 1px);
+    background-size:40px 40px;display:none}
+  .demo #demoGrid{display:block}
+
+  /* ---------- Anatomy labels ---------- */
+  .lbl{position:absolute;left:0;top:0;color:var(--skull);will-change:transform;transition:opacity .15s}
+  .lbl i{position:absolute;left:-3px;top:-3px;width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 6px currentColor}
+  .lbl::after{content:"";position:absolute;top:0;left:3px;width:12px;height:1px;background:currentColor;opacity:.8}
+  .lbl span{position:absolute;left:15px;top:-10px;white-space:nowrap;padding:1px 7px;border-radius:4px;
+    background:rgba(5,8,12,.72);border:1px solid rgba(255,255,255,.12);font-size:11.5px;letter-spacing:.01em}
+  .lbl.left::after{left:-15px}
+  .lbl.left span{left:auto;right:15px}
+  .lbl.approx span{font-style:italic;border-style:dashed}
+  .lbl.brain{color:var(--brain)} .lbl.muscles{color:var(--muscle)} .lbl.hand{color:var(--hand)}
+
+  /* ---------- Control panel ---------- */
+  #panel{position:fixed;top:12px;right:12px;bottom:12px;width:300px;display:flex;flex-direction:column;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;backdrop-filter:blur(10px);
+    box-shadow:0 10px 40px rgba(0,0,0,.5);transition:transform .25s ease;z-index:10}
+  #panel.hidden{transform:translateX(calc(100% + 24px))}
+  #panel header{padding:12px 14px 10px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  #panel header h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.02em;white-space:nowrap}
+  #panel header h1 b{color:var(--accent);font-weight:650}
+  #status{order:3;flex-basis:100%;font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px}
+  #closePanel{margin-left:auto}
+  #status .dot{width:7px;height:7px;border-radius:50%;background:#555}
+  #status.ok .dot{background:#3ddc84;box-shadow:0 0 6px #3ddc84} #status.warn .dot{background:#ffb84d}
+  #panelBody{overflow-y:auto;padding:4px 14px 14px;flex:1}
+  #panelBody::-webkit-scrollbar{width:8px} #panelBody::-webkit-scrollbar-thumb{background:#222b36;border-radius:4px}
+  section{padding:12px 0 6px;border-bottom:1px solid var(--line)}
+  section:last-of-type{border-bottom:0}
+  section h2{font-size:10.5px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);margin:0 0 10px;font-weight:600}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px}
+
+  /* toggle switch */
+  .sw{display:flex;align-items:center;gap:8px;cursor:pointer;padding:3px 0;user-select:none}
+  .sw input{display:none}
+  .sw span{width:30px;height:17px;border-radius:9px;background:#26303c;position:relative;flex:none;transition:background .15s}
+  .sw span::after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:50%;background:#8b96a5;transition:transform .15s,background .15s}
+  .sw input:checked + span{background:rgba(79,209,255,.35)}
+  .sw input:checked + span::after{transform:translateX(13px);background:var(--accent)}
+  .sw .sw-dot{width:8px;height:8px;border-radius:2px;margin-left:auto}
+
+  /* sliders */
+  .rng{margin:6px 0 10px}
+  .rng .row{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}
+  .rng output{color:var(--muted);font-variant-numeric:tabular-nums}
+  input[type=range]{width:100%;height:18px;background:transparent;-webkit-appearance:none;appearance:none;margin:0}
+  input[type=range]::-webkit-slider-runnable-track{height:4px;background:#26303c;border-radius:2px}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:var(--accent);margin-top:-5px;border:2px solid #0b0f14}
+  input[type=range]::-moz-range-track{height:4px;background:#26303c;border-radius:2px}
+  input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:var(--accent);border:2px solid #0b0f14}
+
+  /* segmented + select + buttons */
+  .seg{display:flex;background:#141a21;border:1px solid var(--line2);border-radius:8px;padding:2px;margin-bottom:8px}
+  .seg button{flex:1;border:0;background:transparent;padding:6px 4px;border-radius:6px;cursor:pointer;color:var(--muted);font-size:12px}
+  .seg button.on{background:#25303d;color:var(--text)}
+  select{width:100%;background:#141a21;border:1px solid var(--line2);border-radius:7px;padding:6px 8px;margin:2px 0 8px}
+  .field{font-size:12px;margin:4px 0 2px;color:var(--text)}
+  .btn{background:#1a222c;border:1px solid var(--line2);border-radius:7px;padding:7px 10px;cursor:pointer;font-size:12px}
+  .btn:hover{border-color:#3a4757}
+  .btn.primary{background:var(--accent);color:#041018;border-color:var(--accent);font-weight:600}
+  .btns{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+  .note{font-size:11px;color:var(--muted);margin:6px 0}
+  details summary{cursor:pointer;color:var(--muted);font-size:12px;margin:2px 0 8px}
+  #panel footer{padding:10px 14px;border-top:1px solid var(--line);font-size:10.5px;color:var(--muted);line-height:1.5}
+  #panel footer a{color:#9fb4c8}
+  kbd{background:#1c242e;border:1px solid var(--line2);border-radius:3px;padding:0 4px;font-size:10px}
+
+  /* floating buttons, toasts, start card */
+  #fab{position:fixed;top:12px;right:12px;z-index:9;display:flex;gap:6px}
+  .hint{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:rgba(10,14,19,.85);border:1px solid var(--line2);
+    padding:8px 14px;border-radius:20px;font-size:12.5px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:8;white-space:nowrap}
+  .hint.show{opacity:1}
+  #start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:20;background:rgba(4,6,9,.72);backdrop-filter:blur(6px)}
+  #start.gone{display:none}
+  .card{width:min(440px,92vw);background:#0e1218;border:1px solid var(--line2);border-radius:14px;padding:26px 26px 20px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+  .card h2{margin:0 0 6px;font-size:22px} .card h2 b{color:var(--accent)}
+  .card p{color:#aab4c1;margin:8px 0 16px}
+  .card .priv{font-size:11.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+  #xrErr{color:#ffb2a8;font-size:12px;min-height:1em}
+  #drop{position:fixed;inset:0;border:2px dashed var(--accent);background:rgba(79,209,255,.07);display:none;align-items:center;justify-content:center;font-size:18px;z-index:30}
+  #drop.show{display:flex}
+</style>
+</head>
+<body>
+
+<div id="viewport">
+  <div id="stage" class="mirror">
+    <div id="demoGrid"></div>
+    <video id="video" playsinline muted></video>
+    <canvas id="gl"></canvas>
+    <canvas id="xrOverlay"></canvas>
+    <div id="labels"></div>
+  </div>
+</div>
+
+<div id="fab"><button class="btn" id="openPanel" title="Show controls (H)">☰ Controls</button></div>
+
+<aside id="panel">
+  <header>
+    <h1>X-Ray <b>Mirror</b></h1>
+    <div id="status"><span class="dot"></span><span id="statusText">Idle</span></div>
+    <button class="btn" id="closePanel" title="Hide controls (H)" style="padding:3px 8px">✕</button>
+  </header>
+  <div id="panelBody">
+
+    <section>
+      <h2>Mode</h2>
+      <div class="seg" data-key="mode">
+        <button data-val="head">Head + hand</button>
+        <button data-val="hand">Hand bones only</button>
+      </div>
+    </section>
+
+    <section id="secLayers">
+      <h2>Anatomical layers</h2>
+      <div class="grid2">
+        <label class="sw"><input type="checkbox" data-key="layers.skull"><span></span>Skull<i class="sw-dot" style="background:var(--skull)"></i></label>
+        <label class="sw"><input type="checkbox" data-key="layers.brain"><span></span>Brain<i class="sw-dot" style="background:var(--brain)"></i></label>
+        <label class="sw"><input type="checkbox" data-key="layers.muscles"><span></span>Muscles<i class="sw-dot" style="background:var(--muscle)"></i></label>
+        <label class="sw"><input type="checkbox" id="everything"><span></span>Everything</label>
+        <label class="sw"><input type="checkbox" data-key="layers.hand"><span></span>Hand bones<i class="sw-dot" style="background:var(--hand)"></i></label>
+        <label class="sw"><input type="checkbox" data-key="labels"><span></span>Show labels</label>
+      </div>
+    </section>
+
+    <section>
+      <h2>Look</h2>
+      <div class="field">Material style</div>
+      <select data-key="style">
+        <option value="xray">X-ray (rim glow)</option>
+        <option value="hologram">Hologram</option>
+        <option value="flame">Flame</option>
+        <option value="jelly">Jelly</option>
+        <option value="solid">Solid anatomical</option>
+      </select>
+      <div class="rng"><div class="row"><label>Opacity (see-through)</label><output data-for="opacity"></output></div>
+        <input type="range" data-key="opacity" min="0" max="1" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Brightness</label><output data-for="brightness"></output></div>
+        <input type="range" data-key="brightness" min="0.2" max="2.5" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Dim camera image</label><output data-for="videoDim"></output></div>
+        <input type="range" data-key="videoDim" min="0" max="0.95" step="0.01"></div>
+    </section>
+
+    <section id="secFit">
+      <h2>Fit to head</h2>
+      <div class="rng"><div class="row"><label>Overall size</label><output data-for="size"></output></div>
+        <input type="range" data-key="size" min="0.5" max="1.6" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Width</label><output data-for="width"></output></div>
+        <input type="range" data-key="width" min="0.6" max="1.4" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Height</label><output data-for="height"></output></div>
+        <input type="range" data-key="height" min="0.6" max="1.4" step="0.01"></div>
+      <div class="rng"><div class="row"><label>Depth</label><output data-for="depth"></output></div>
+        <input type="range" data-key="depth" min="0.6" max="1.4" step="0.01"></div>
+      <details>
+        <summary>Fine position &amp; smoothing</summary>
+        <div class="rng"><div class="row"><label>Shift left / right</label><output data-for="offX"></output></div>
+          <input type="range" data-key="offX" min="-5" max="5" step="0.1"></div>
+        <div class="rng"><div class="row"><label>Shift up / down</label><output data-for="offY"></output></div>
+          <input type="range" data-key="offY" min="-6" max="6" step="0.1"></div>
+        <div class="rng"><div class="row"><label>Shift forward / back</label><output data-for="offZ"></output></div>
+          <input type="range" data-key="offZ" min="-6" max="6" step="0.1"></div>
+        <div class="rng"><div class="row"><label>Motion smoothing</label><output data-for="smoothing"></output></div>
+          <input type="range" data-key="smoothing" min="0" max="0.9" step="0.01"></div>
+      </details>
+      <div class="btns"><button class="btn" id="resetFit">Reset fit</button></div>
+    </section>
+
+    <section id="secCut">
+      <h2>Vertical cut-off</h2>
+      <div class="seg" data-key="cutMode">
+        <button data-val="full">Full head</button>
+        <button data-val="top">Top only</button>
+        <button data-val="lower">Lower face</button>
+      </div>
+      <div class="rng"><div class="row"><label>Cut height</label><output data-for="cutHeight"></output></div>
+        <input type="range" data-key="cutHeight" min="-12" max="12" step="0.1"></div>
+    </section>
+
+    <section>
+      <h2>Interactive</h2>
+      <label class="sw"><input type="checkbox" data-key="lens"><span></span>Lens mode — fingertip reveals anatomy</label>
+      <div class="rng"><div class="row"><label>Lens size</label><output data-for="lensSize"></output></div>
+        <input type="range" data-key="lensSize" min="50" max="320" step="1"></div>
+      <label class="sw"><input type="checkbox" data-key="debug"><span></span>Debug view — raw landmarks</label>
+      <label class="sw"><input type="checkbox" data-key="mirror"><span></span>Mirror image</label>
+      <div class="field" style="margin-top:8px">Screen fit</div>
+      <div class="seg" data-key="fit">
+        <button data-val="cover">Fill screen</button>
+        <button data-val="contain">Whole frame</button>
+      </div>
+      <div class="field">Camera</div>
+      <select id="camSelect"><option value="">Default camera</option></select>
+    </section>
+
+    <section>
+      <h2>Anatomy models (BodyParts3D)</h2>
+      <div class="field">Head anatomy</div>
+      <div class="seg" data-key="anatomy">
+        <button data-val="real">BodyParts3D (real)</button>
+        <button data-val="simple">Simplified</button>
+      </div>
+      <div class="field">Hand bones</div>
+      <div class="seg" data-key="handModel">
+        <button data-val="real">Real bones</button>
+        <button data-val="simple">Simplified</button>
+      </div>
+      <label class="sw"><input type="checkbox" data-key="swapHands"><span></span>Swap left / right hand models</label>
+      <p class="note" id="packStatus"></p>
+      <details>
+      <summary>Import other model files</summary>
+      <p class="note">Drop BodyParts3D <b>.obj</b> files (plus the parts list <b>.txt</b> for names) anywhere on the page, or pick them here. Files stay on this computer.</p>
+      <input type="file" id="fileIn" multiple accept=".obj,.stl,.glb,.gltf,.txt" style="display:none">
+      <div class="btns"><button class="btn primary" id="pickFiles">Load model files…</button></div>
+      <div class="field">Import into layer</div>
+      <select data-key="importLayer">
+        <option value="auto">Auto (by part name)</option>
+        <option value="skull">Skull</option>
+        <option value="brain">Brain</option>
+        <option value="muscles">Muscles</option>
+      </select>
+      <div class="field">Source up-axis</div>
+      <select data-key="importUp">
+        <option value="z">Z-up (BodyParts3D)</option>
+        <option value="y">Y-up (glTF / most tools)</option>
+      </select>
+      <label class="sw"><input type="checkbox" data-key="importFlip"><span></span>Flip front / back</label>
+      <label class="sw"><input type="checkbox" data-key="useImported"><span></span>Use imported models</label>
+      <div class="btns"><button class="btn" id="refit">Re-fit to head</button><button class="btn" id="clearImp">Clear imported</button></div>
+      <div class="note" id="impStatus">No models imported.</div>
+      </details>
+    </section>
+
+    <section>
+      <h2>Shortcuts</h2>
+      <div class="note"><kbd>H</kbd> panel &nbsp;<kbd>F</kbd> fullscreen &nbsp;<kbd>L</kbd> lens &nbsp;<kbd>D</kbd> debug &nbsp;<kbd>M</kbd> mode &nbsp;<kbd>S</kbd> next style</div>
+      <div class="btns"><button class="btn" id="fsBtn">Fullscreen</button><button class="btn" id="resetAll">Reset all settings</button></div>
+    </section>
+  </div>
+  <footer>
+    Anatomy models: <a href="https://dbarchive.biosciencedbc.jp/en/bodyparts3d/download.html" target="_blank" rel="noopener">BodyParts3D, The Database Center for Life Science</a> (© DBCLS, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>; simplified and aligned for this app). <i>Italic</i> labels mark approximate face muscles, which BodyParts3D does not include.<br>
+    Video never leaves this device — all tracking runs locally in your browser. For entertainment and education, not medical use.
+  </footer>
+</aside>
+
+<div id="start">
+  <div class="card">
+    <h2>X-Ray <b>Mirror</b></h2>
+    <p>See a labeled skull, brain, muscles and hand bones that follow your face and hand live through your webcam.</p>
+    <div class="btns">
+      <button class="btn primary" id="startCam">Start camera</button>
+      <button class="btn" id="startDemo">Demo without camera</button>
+    </div>
+    <div id="xrErr"></div>
+    <div class="note" id="fileHint" style="display:none">Tip: for the most reliable start (and offline use), close this tab and double-click <b>Start X-Ray Mirror</b> in the folder instead.</div>
+    <div class="priv">🔒 Runs entirely in this browser. The camera feed is never uploaded or recorded. No install, no account.</div>
+  </div>
+</div>
+
+<div class="hint" id="hint"></div>
+<div id="drop">Drop BodyParts3D model files to load them</div>
+
+<script>
+  // Watchdog: if the app's code can't load (no internet, blocked CDN, ad blocker), say so instead of failing silently.
+  if (!XRAY_LOCAL) document.getElementById('fileHint').style.display = 'block';
+  setTimeout(function () {
+    if (window.xray) return;
+    document.getElementById('xrErr').innerHTML = XRAY_LOCAL
+      ? 'The app failed to load. Reload the page; if it keeps happening, copy the whole folder again from the zip.'
+      : "The 3D engine couldn't be downloaded, so the buttons won't work. Close this tab and double-click <b>Start X-Ray Mirror</b> in the folder (works offline), or check the internet connection / ad blocker.";
+    ['startCam', 'startDemo'].forEach(function (id) { document.getElementById(id).disabled = true; });
+  }, 12000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { mergeVertices, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const V3 = THREE.Vector3;
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+/* =====================================================================
+   §1 CONFIG & SETTINGS
+   ===================================================================== */
+const MP = window.XRAY_LOCAL ? './vendor/mediapipe' : 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
+const GMODELS = 'https://storage.googleapis.com/mediapipe-models/';
+const CONFIG = Object.assign({
+  mpBundle:  MP + '/vision_bundle.mjs',
+  mpWasm:    MP + '/wasm',
+  // Tracking models: Google's official copy first; the bundled copy in ./models if that can't be reached.
+  faceModel: [GMODELS + 'face_landmarker/face_landmarker/float16/1/face_landmarker.task', 'models/face_landmarker.task'],
+  handModel: [GMODELS + 'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', 'models/hand_landmarker.task'],
+  manifestUrl: '',     // optional: e.g. 'assets/bodyparts3d/manifest.json' to auto-load hosted anatomy models
+  fovDeg: 50,          // virtual camera FOV; alignment is fov-independent, only perspective feel changes
+  faceWidthCm: window.XRAY_PACK?.faceWidthCm || 15.33,   // landmarks 234↔454 on MediaPipe's canonical face (cm)
+  maxHands: 2,
+}, window.XRAY_CONFIG || {});
+
+const PACK = window.XRAY_PACK || null;   // real anatomy from x-ray-anatomy-pack.js (optional)
+
+const DEFAULTS = {
+  mode: 'head',                                   // 'head' | 'hand'
+  layers: { skull: true, brain: true, muscles: false, hand: true },
+  labels: true,
+  style: 'xray',
+  opacity: 0.85, brightness: 1.0, videoDim: 0.35,
+  size: 1, width: 1, height: 1, depth: 1,
+  offX: 0, offY: 0, offZ: 0, smoothing: 0.55,
+  cutMode: 'full', cutHeight: 3.5,
+  lens: false, lensSize: 130,
+  debug: false, mirror: true, fit: 'cover',
+  importLayer: 'auto', importUp: 'z', importFlip: false, useImported: true,
+  anatomy: 'real', handModel: 'real', swapHands: false,
+};
+const STORE_KEY = 'xray-mirror-settings-v1';
+const S = loadSettings();
+
+function loadSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); } catch (e) {}
+  const s = structuredClone(DEFAULTS);
+  Object.assign(s, saved, { layers: Object.assign({}, DEFAULTS.layers, saved.layers || {}) });
+  return s;
+}
+function saveSettings() { try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) {} }
+const getPath = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
+function setPath(o, p, v) { const ks = p.split('.'); const last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v; }
+
+/* =====================================================================
+   §2 UI WIRING — every control carries data-key="<setting path>"
+   ===================================================================== */
+const FMT = {
+  opacity: v => Math.round(v * 100) + '%', brightness: v => v.toFixed(2) + '×', videoDim: v => Math.round(v * 100) + '%',
+  size: v => v.toFixed(2) + '×', width: v => v.toFixed(2) + '×', height: v => v.toFixed(2) + '×', depth: v => v.toFixed(2) + '×',
+  offX: v => v.toFixed(1) + ' cm', offY: v => v.toFixed(1) + ' cm', offZ: v => v.toFixed(1) + ' cm',
+  smoothing: v => Math.round(v * 100) + '%', cutHeight: v => (v > 0 ? '+' : '') + v.toFixed(1) + ' cm', lensSize: v => v + ' px',
+};
+
+function syncUI() {
+  $$('[data-key]').forEach(el => {
+    const key = el.dataset.key, val = getPath(S, key);
+    if (el.classList.contains('seg')) el.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.val === val));
+    else if (el.type === 'checkbox') el.checked = !!val;
+    else el.value = val;
+    const out = document.querySelector(`output[data-for="${key}"]`);
+    if (out && FMT[key]) out.textContent = FMT[key](+val);
+  });
+  $('#everything').checked = S.layers.skull && S.layers.brain && S.layers.muscles;
+  const headOnly = S.mode === 'hand';
+  ['#secFit', '#secCut'].forEach(s => $(s).style.opacity = headOnly ? .4 : 1);
+}
+
+function setSetting(key, val) {
+  setPath(S, key, val);
+  if (key === 'cutMode') S.cutHeight = val === 'lower' ? -0.5 : 3.5;   // sensible default per cut mode
+  applySetting(key);
+  if (key === 'cutMode') applySetting('cutHeight');
+  syncUI(); saveSettings();
+}
+
+function bindUI() {
+  $$('[data-key]').forEach(el => {
+    const key = el.dataset.key;
+    if (el.classList.contains('seg')) {
+      el.addEventListener('click', e => { const b = e.target.closest('button'); if (b) setSetting(key, b.dataset.val); });
+    } else if (el.type === 'checkbox') {
+      el.addEventListener('change', () => setSetting(key, el.checked));
+    } else if (el.type === 'range') {
+      el.addEventListener('input', () => setSetting(key, parseFloat(el.value)));
+    } else {
+      el.addEventListener('change', () => setSetting(key, el.value));
+    }
+  });
+  $('#everything').addEventListener('change', e => {
+    ['skull', 'brain', 'muscles'].forEach(l => S.layers[l] = e.target.checked);
+    applySetting('layers'); syncUI(); saveSettings();
+  });
+  $('#resetFit').onclick = () => { ['size', 'width', 'height', 'depth', 'offX', 'offY', 'offZ'].forEach(k => S[k] = DEFAULTS[k]); applySetting('size'); syncUI(); saveSettings(); };
+  $('#resetAll').onclick = () => { Object.assign(S, structuredClone(DEFAULTS)); applyAll(); syncUI(); saveSettings(); };
+  $('#openPanel').onclick = () => togglePanel(true);
+  $('#closePanel').onclick = () => togglePanel(false);
+  $('#fsBtn').onclick = toggleFullscreen;
+  $('#pickFiles').onclick = () => $('#fileIn').click();
+  $('#fileIn').onchange = e => { importFiles(e.target.files); e.target.value = ''; };
+  $('#refit').onclick = () => { fitImports(true); };
+  $('#clearImp').onclick = clearImports;
+  $('#camSelect').onchange = e => startCamera(e.target.value);
+
+  window.addEventListener('keydown', e => {
+    if (e.target.matches('input,select,textarea')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'h') togglePanel();
+    else if (k === 'f') toggleFullscreen();
+    else if (k === 'l') setSetting('lens', !S.lens);
+    else if (k === 'd') setSetting('debug', !S.debug);
+    else if (k === 'm') setSetting('mode', S.mode === 'head' ? 'hand' : 'head');
+    else if (k === 's') { const st = Object.keys(STYLE_ID); setSetting('style', st[(st.indexOf(S.style) + 1) % st.length]); hint('Style: ' + S.style); }
+  });
+
+  // Drag & drop BodyParts3D files anywhere on the page
+  let dragDepth = 0;
+  window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; $('#drop').classList.add('show'); });
+  window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('#drop').classList.remove('show'); } });
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; $('#drop').classList.remove('show'); if (e.dataTransfer.files.length) importFiles(e.dataTransfer.files); });
+}
+
+function togglePanel(force) {
+  const p = $('#panel'); const show = force ?? p.classList.contains('hidden');
+  p.classList.toggle('hidden', !show);
+  $('#fab').style.display = show ? 'none' : 'flex';
+}
+function toggleFullscreen() {
+  try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {}
+}
+let hintTimer;
+function hint(msg, ms = 2200) {
+  const h = $('#hint'); h.textContent = msg; h.classList.add('show');
+  clearTimeout(hintTimer); if (ms) hintTimer = setTimeout(() => h.classList.remove('show'), ms);
+}
+function setStatus(text, cls) { $('#statusText').textContent = text; $('#status').className = cls || ''; }
+
+/* =====================================================================
+   §3 THREE.JS SCENE
+   Coordinates are centimetres in camera space: camera at origin looking
+   down -Z, +Y up, +X = right side of the (un-mirrored) camera image.
+   ===================================================================== */
+const stage = $('#stage'), video = $('#video'), glCanvas = $('#gl'), dbgCanvas = $('#xrOverlay'), labelLayer = $('#labels');
+const dbg = dbgCanvas.getContext('2d');
+
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, alpha: true, antialias: true });
+renderer.setClearColor(0x000000, 0);
+renderer.localClippingEnabled = true;
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+renderer.setPixelRatio(DPR);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(CONFIG.fovDeg, 16 / 9, 1, 2000);
+
+// Head hierarchy: headRoot (tracked pose) → headFit (user size/offset) → layers
+const headRoot = new THREE.Group(); scene.add(headRoot);
+const headFit = new THREE.Group(); headRoot.add(headFit);
+const proc = { skull: new THREE.Group(), brain: new THREE.Group(), muscles: new THREE.Group() };  // built-in models
+const importRoot = new THREE.Group(); importRoot.matrixAutoUpdate = false; headFit.add(importRoot);
+const imp = { skull: new THREE.Group(), brain: new THREE.Group(), muscles: new THREE.Group() };   // BodyParts3D models
+const real = { skull: new THREE.Group(), brain: new THREE.Group(), muscles: new THREE.Group() };   // BodyParts3D pack
+for (const l in proc) { headFit.add(proc[l]); headFit.add(real[l]); importRoot.add(imp[l]); }
+const handRoot = new THREE.Group(); scene.add(handRoot);
+
+// Stage box: same aspect as the camera frame, scaled to cover (or fit) the window.
+let box = { w: 1280, h: 720 };
+function layout() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const W = innerWidth, H = innerHeight;
+  const sc = S.fit === 'cover' ? Math.max(W / vw, H / vh) : Math.min(W / vw, H / vh);
+  box = { w: Math.round(vw * sc), h: Math.round(vh * sc) };
+  Object.assign(stage.style, { width: box.w + 'px', height: box.h + 'px', left: (W - box.w) / 2 + 'px', top: (H - box.h) / 2 + 'px' });
+  renderer.setSize(box.w, box.h, false);
+  dbgCanvas.width = box.w * DPR; dbgCanvas.height = box.h * DPR;
+  camera.aspect = vw / vh; camera.updateProjectionMatrix();
+}
+addEventListener('resize', layout);
+
+/** Focal length in pixels of the video frame, matching the virtual camera. */
+const focalPx = (H) => (H / 2) / Math.tan(THREE.MathUtils.degToRad(CONFIG.fovDeg) / 2);
+
+/* =====================================================================
+   §4 MATERIAL STYLES — one shader, five looks (add more in STYLE_ID +
+   the fragment shader branch). Shared uniforms drive every material.
+   ===================================================================== */
+const STYLE_ID = { xray: 0, hologram: 1, flame: 2, jelly: 3, solid: 4 };
+const U = {                                     // shared by all anatomy materials
+  uTime: { value: 0 }, uOpacity: { value: 0.85 }, uBrightness: { value: 1 }, uStyle: { value: 0 },
+};
+const headLens = { value: new THREE.Vector4(0, 0, 0, 0) };   // x, y, radius (drawing-buffer px), enabled
+const noLens = { value: new THREE.Vector4(0, 0, 0, 0) };
+
+const VERT = /* glsl */`
+  #include <clipping_planes_pars_vertex>
+  attribute vec3 aTint;
+  uniform float uTime; uniform int uStyle;
+  varying vec3 vN; varying vec3 vView; varying vec3 vTint; varying vec3 vWorld; varying vec2 vUv;
+  void main() {
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    vec4 mvPosition = viewMatrix * world;
+    vN = normalize(normalMatrix * normal);
+    // Shape effects are applied in view space so they are in cm regardless of mesh scale.
+    if (uStyle == 2) {        // flame: flickering tongues pushed outwards
+      float w = sin(world.y * 0.9 - uTime * 7.0 + world.x * 0.6) * 0.5 + 0.5;
+      mvPosition.xyz += vN * (0.15 + 0.45 * w * w);
+    } else if (uStyle == 3) { // jelly: slow wobble
+      mvPosition.xyz += vN * 0.22 * sin(uTime * 3.2 + world.y * 0.7 + world.x * 0.4);
+    }
+    #include <clipping_planes_vertex>
+    vView = normalize(-mvPosition.xyz);
+    vTint = aTint; vWorld = world.xyz; vUv = uv;
+    gl_Position = projectionMatrix * mvPosition;
+  }`;
+
+const FRAG = /* glsl */`
+  #include <clipping_planes_pars_fragment>
+  uniform vec3 uColor; uniform float uOpacity, uBrightness, uTime, uStriate, uGain; uniform int uStyle; uniform vec4 uLens;
+  varying vec3 vN; varying vec3 vView; varying vec3 vTint; varying vec3 vWorld; varying vec2 vUv;
+  float h31(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
+  float vnoise(vec3 p) {
+    vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(h31(i), h31(i + vec3(1,0,0)), f.x), mix(h31(i + vec3(0,1,0)), h31(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(h31(i + vec3(0,0,1)), h31(i + vec3(1,0,1)), f.x), mix(h31(i + vec3(0,1,1)), h31(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  void main() {
+    #include <clipping_planes_fragment>
+    vec3 n = normalize(vN); if (!gl_FrontFacing) n = -n;
+    float ndv = clamp(dot(n, normalize(vView)), 0.0, 1.0);
+    float rim = 1.0 - ndv;
+    vec3 base = uColor * vTint;
+    float fibres = 1.0 - uStriate * 0.4 * (0.5 + 0.5 * sin(vUv.x * 140.0));   // muscle striations
+    vec3 col; float a;
+    if (uStyle == 0) {            // X-RAY: transparent centre, glowing silhouette
+      float r = pow(rim, 1.7);
+      col = mix(base, vec3(0.82, 0.95, 1.0), 0.35) * (0.10 + 1.3 * r) * fibres;
+      a = 0.12 + 0.88 * r;
+    } else if (uStyle == 1) {     // HOLOGRAM: cyan scanlines + flicker
+      float scan = 0.55 + 0.45 * sin(gl_FragCoord.y * 1.4 - uTime * 9.0);
+      float flick = 0.9 + 0.1 * sin(uTime * 41.0);
+      col = mix(vec3(0.25, 0.95, 1.0), base, 0.25) * (0.15 + 1.4 * pow(rim, 1.3)) * scan * flick;
+      a = 0.2 + 0.8 * rim;
+    } else if (uStyle == 2) {     // FLAME: rising noise, red → orange → white-hot rim
+      float nz = vnoise(vWorld * 0.55 + vec3(0.0, -uTime * 2.6, 0.0)) * 0.65 + vnoise(vWorld * 1.3 + vec3(0.0, -uTime * 4.0, 0.0)) * 0.35;
+      float heat = clamp(pow(rim, 1.1) * 1.25 + nz * 0.75 - 0.35, 0.0, 1.0);
+      col = mix(vec3(0.55, 0.04, 0.0), vec3(1.0, 0.5, 0.05), smoothstep(0.1, 0.6, heat));
+      col = mix(col, vec3(1.0, 0.95, 0.65), smoothstep(0.65, 1.0, heat)) * (0.25 + 1.5 * heat);
+      a = heat;
+    } else if (uStyle == 3) {     // JELLY: glossy, translucent, wobbling
+      vec3 L = normalize(vec3(0.4, 0.8, 0.6)); vec3 H = normalize(L + normalize(vView));
+      float diff = max(dot(n, L), 0.0); float spec = pow(max(dot(n, H), 0.0), 70.0);
+      col = base * (0.35 + 0.55 * diff) + vec3(spec) + base * pow(rim, 2.0) * 0.9;
+      a = 0.42 + 0.45 * rim + spec * 0.5;
+    } else {                      // SOLID: simple lit anatomy-atlas look
+      vec3 L = normalize(vec3(0.3, 0.7, 0.65));
+      float diff = max(dot(n, L), 0.0);
+      col = base * (0.3 + 0.8 * diff) * fibres + vec3(0.07) * pow(rim, 3.0);
+      a = 1.0;
+    }
+    a *= uOpacity;
+    if (uStyle != 4) a *= uGain;  // dense layers (hundreds of overlapping parts) glow less so they do not wash out
+    if (uLens.w > 0.5) {          // LENS: only show inside a soft circle around the fingertip
+      float m = 1.0 - smoothstep(uLens.z * 0.8, uLens.z, distance(gl_FragCoord.xy, uLens.xy));
+      if (m <= 0.002) discard;
+      a *= m; col *= m;
+    }
+    gl_FragColor = vec4(col * uBrightness, clamp(a, 0.0, 1.0));
+  }`;
+
+const allMaterials = [], headMaterials = [];
+/** Create an anatomy material. `head` materials get the cut-off plane and the lens mask. */
+function makeMaterial(color, { striate = 0, head = true, doubleSide = false, gain = 1 } = {}) {
+  const m = new THREE.ShaderMaterial({
+    uniforms: { ...U, uColor: { value: new THREE.Color(color) }, uStriate: { value: striate }, uGain: { value: gain }, uLens: head ? headLens : noLens },
+    vertexShader: VERT, fragmentShader: FRAG,
+    transparent: true, clipping: true, side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+  });
+  allMaterials.push(m); if (head) headMaterials.push(m);
+  styleMaterial(m);
+  return m;
+}
+function styleMaterial(m) {
+  const glow = S.style === 'xray' || S.style === 'hologram' || S.style === 'flame';
+  m.blending = glow ? THREE.AdditiveBlending : THREE.NormalBlending;
+  m.depthWrite = S.style === 'solid';
+}
+
+const COLORS = { skull: 0xeee6cf, brain: 0xff9fb4, muscles: 0xe2564d, eye: 0xf2f5ff, hand: 0xf1ead9 };
+const MAT = {
+  skull: makeMaterial(COLORS.skull),
+  skullPlate: makeMaterial(COLORS.skull, { doubleSide: true }),
+  brain: makeMaterial(0xffffff),                     // brain uses per-vertex lobe tints
+  muscles: makeMaterial(COLORS.muscles, { striate: 1 }),
+  musclePatch: makeMaterial(COLORS.muscles, { striate: 1, doubleSide: true }),
+  eye: makeMaterial(COLORS.eye),
+  hand: makeMaterial(COLORS.hand, { head: false }),
+};
+MAT.real = makeMaterial(0xffffff, { gain: 0.6 });        // real parts carry their own per-vertex tints
+MAT.realBrain = makeMaterial(0xffffff, { gain: 0.3 });
+MAT.realMuscle = makeMaterial(0xffffff, { gain: 0.75 });
+MAT.realEye = makeMaterial(0xffffff, { gain: 0.8 });
+MAT.approx = makeMaterial(0xffffff, { gain: 0.7, doubleSide: true });   // approximate face muscles (not in BodyParts3D)
+const IMP_MAT = { skull: makeMaterial(COLORS.skull), brain: makeMaterial(COLORS.brain), muscles: makeMaterial(COLORS.muscles, { striate: 0 }) };
+
+/* =====================================================================
+   §5 PROCEDURAL ANATOMY (placeholder until BodyParts3D meshes are loaded)
+   Head frame: origin between face-contour landmarks 234/454 (≈ in front
+   of the ears, at eye height), +Y up, +Z out of the face, units = cm.
+   Every transform is baked into geometry so anchors/bounds stay simple.
+   ===================================================================== */
+// --- tiny helpers ---------------------------------------------------------
+const smooth = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+const PERM = new Uint8Array(512);
+(() => { const p = [...Array(256).keys()]; let s = 1337; for (let i = 255; i > 0; i--) { s = (s * 16807) % 2147483647; const j = s % (i + 1); [p[i], p[j]] = [p[j], p[i]]; } for (let i = 0; i < 512; i++) PERM[i] = p[i & 255]; })();
+function noise3(x, y, z) { // Ken Perlin's improved noise, range ≈ [-1, 1]
+  const fade = t => t * t * t * (t * (t * 6 - 15) + 10), lerp = (a, b, t) => a + t * (b - a);
+  const grad = (h, x, y, z) => { h &= 15; const u = h < 8 ? x : y, v = h < 4 ? y : (h === 12 || h === 14 ? x : z); return ((h & 1) ? -u : u) + ((h & 2) ? -v : v); };
+  const X = Math.floor(x) & 255, Y = Math.floor(y) & 255, Z = Math.floor(z) & 255;
+  x -= Math.floor(x); y -= Math.floor(y); z -= Math.floor(z);
+  const u = fade(x), v = fade(y), w = fade(z);
+  const A = PERM[X] + Y, AA = PERM[A] + Z, AB = PERM[A + 1] + Z, B = PERM[X + 1] + Y, BA = PERM[B] + Z, BB = PERM[B + 1] + Z;
+  return lerp(lerp(lerp(grad(PERM[AA], x, y, z), grad(PERM[BA], x - 1, y, z), u), lerp(grad(PERM[AB], x, y - 1, z), grad(PERM[BB], x - 1, y - 1, z), u), v),
+              lerp(lerp(grad(PERM[AA + 1], x, y, z - 1), grad(PERM[BA + 1], x - 1, y, z - 1), u), lerp(grad(PERM[AB + 1], x, y - 1, z - 1), grad(PERM[BB + 1], x - 1, y - 1, z - 1), u), v), w);
+}
+/** Unit sphere with welded seam (so recomputed normals have no crease). */
+function weldedSphere(w, h) { const g = new THREE.SphereGeometry(1, w, h); g.deleteAttribute('uv'); g.deleteAttribute('normal'); return mergeVertices(g); }
+/** Move every vertex through fn(v) (v is a Vector3, edit in place). */
+function deform(geo, fn) { const p = geo.attributes.position, v = new V3(); for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i); fn(v, i); p.setXYZ(i, v.x, v.y, v.z); } return geo; }
+/** Add the per-vertex tint attribute every anatomy material reads. tint: Color or (v, outColor) => void */
+function tinted(geo, tint = new THREE.Color(1, 1, 1), recomputeNormals = true) {
+  if (recomputeNormals || !geo.attributes.normal) geo.computeVertexNormals();
+  const p = geo.attributes.position, a = new Float32Array(p.count * 3), v = new V3(), c = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    if (typeof tint === 'function') { v.fromBufferAttribute(p, i); tint(v, c); } else c.copy(tint);
+    a[i * 3] = c.r; a[i * 3 + 1] = c.g; a[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('aTint', new THREE.BufferAttribute(a, 3));
+  return geo;
+}
+function addMesh(layerGroup, geo, mat, name, opts = {}) {
+  const m = new THREE.Mesh(geo, mat); m.name = name; Object.assign(m.userData, opts); layerGroup.add(m); return m;
+}
+/** Tube through points (cm). */
+function tube(points, radius, segs = 80, radial = 12) {
+  const curve = new THREE.CatmullRomCurve3(points.map(p => new V3(...p)), false, 'centripetal');
+  return new THREE.TubeGeometry(curve, segs, radius, radial, false);
+}
+/** Capsule spanning a → b. */
+function capsuleBetween(a, b, r, sx = 1) {
+  a = new V3(...a); b = new V3(...b);
+  const len = a.distanceTo(b), g = new THREE.CapsuleGeometry(r, Math.max(0.01, len - 2 * r), 6, 16);
+  g.scale(sx, 1, 1);
+  const q = new THREE.Quaternion().setFromUnitVectors(new V3(0, 1, 0), b.clone().sub(a).normalize());
+  g.applyQuaternion(q); g.translate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+  return g;
+}
+/** Curved shell patch on an ellipsoid (u = azimuth from +Z toward +X, v = elevation, degrees). uv.x runs across the patch. */
+function ellipsoidPatch(C, R, u0, u1, v0, v1, inflate = 1.03, taper = 0, su = 32, sv = 24) {
+  const pos = [], uv = [], idx = [], D = Math.PI / 180, uc = (u0 + u1) / 2;
+  for (let j = 0; j <= sv; j++) for (let i = 0; i <= su; i++) {
+    const tv = j / sv, v = (v0 + (v1 - v0) * tv) * D;
+    let u = u0 + (u1 - u0) * (i / su); u = uc + (u - uc) * (1 - taper * (1 - tv)); u *= D;   // taper narrows the bottom (fan shape)
+    pos.push(C[0] + R[0] * inflate * Math.cos(v) * Math.sin(u), C[1] + R[1] * inflate * Math.sin(v), C[2] + R[2] * inflate * Math.cos(v) * Math.cos(u));
+    uv.push(i / su, tv);
+  }
+  for (let j = 0; j < sv; j++) for (let i = 0; i < su; i++) {
+    const a = j * (su + 1) + i, b = a + 1, c = a + su + 1, d = c + 1;
+    idx.push(a, b, d, a, d, c);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  return g;   // rendered double-sided, so winding does not matter
+}
+/** Ribbon between two curves (used for the mandible plate). */
+function ribbon(ptsA, ptsB, n = 120) {
+  const ca = new THREE.CatmullRomCurve3(ptsA.map(p => new V3(...p)), false, 'centripetal');
+  const cb = new THREE.CatmullRomCurve3(ptsB.map(p => new V3(...p)), false, 'centripetal');
+  const pos = [], idx = [];
+  for (let i = 0; i <= n; i++) { const a = ca.getPoint(i / n), b = cb.getPoint(i / n); pos.push(a.x, a.y, a.z, b.x, b.y, b.z); }
+  for (let i = 0; i < n; i++) { const k = i * 2; idx.push(k, k + 1, k + 3, k, k + 3, k + 2); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx);
+  return g;
+}
+const mirrorPts = pts => [...pts, ...pts.slice(0, -1).reverse().map(([x, y, z]) => [-x, y, z])];
+
+// --- key dimensions (cm, head frame) ---------------------------------------
+const CR = { c: [0, 3.2, -0.8], r: [7.1, 8.2, 9.4] };       // cranium ellipsoid
+const EYE = { x: 3.2, y: 0.6, z: 6.1, r: 1.2 };              // eyeball centres (±x)
+const ORBIT_R = 1.95, ORBIT_DEPTH = 2.6;
+
+function buildSkull(G) {
+  const [cx, cy, cz] = CR.c, [rx, ry, rz] = CR.r;
+  // Cranium: ellipsoid with flattened temples & base, orbits pressed in.
+  const cranium = deform(weldedSphere(128, 96), v => {
+    v.set(cx + v.x * rx, cy + v.y * ry, cz + v.z * rz);
+    v.x *= 1 - 0.06 * Math.exp(-((v.y - 1) ** 2) / 12);
+    if (v.y < -1.5) v.y = -1.5 + (v.y + 1.5) * 0.45;
+    if (v.z > 2) for (const s of [-1, 1]) {
+      const r = Math.hypot(v.x - s * EYE.x, (v.y - EYE.y) * 1.12);
+      if (r < ORBIT_R) v.z -= ORBIT_DEPTH * Math.pow(1 - (r / ORBIT_R) ** 2, 0.8);
+    }
+  });
+  addMesh(G, tinted(cranium), MAT.skull, 'Cranium');
+
+  // Sutures (coronal, sagittal, lambdoid) as thin raised lines on the cranium.
+  const onFront = (x, y) => cz + rz * Math.sqrt(Math.max(0, 1 - (x / rx) ** 2 - ((y - cy) / ry) ** 2));
+  const onBack = (x, y) => cz - rz * Math.sqrt(Math.max(0, 1 - (x / rx) ** 2 - ((y - cy) / ry) ** 2));
+  const lift = p => { const d = new V3(...p).sub(new V3(cx, cy, cz)).multiplyScalar(1.008); return [cx + d.x, cy + d.y, cz + d.z]; };
+  const coronal = [];
+  for (let i = 0; i <= 24; i++) {
+    const t = -0.12 * Math.PI + (1.24 * Math.PI) * i / 24, zt = 2.4 - 2.0 * Math.max(0, Math.sin(t));
+    const k = Math.sqrt(1 - ((zt - cz) / rz) ** 2);
+    coronal.push(lift([rx * k * Math.cos(t), cy + ry * k * Math.sin(t), zt]));
+  }
+  const top = coronal[12], lambdaZ = -7.6, sag = [], lam = [];
+  for (let i = 0; i <= 12; i++) { const z = top[2] + (lambdaZ - top[2]) * i / 12; sag.push(lift([0, cy + ry * Math.sqrt(1 - ((z - cz) / rz) ** 2), z])); }
+  const lamY = sag[12][1];
+  for (let i = -8; i <= 8; i++) { const t = i / 8, x = 5.6 * t, y = lamY + (0.8 - lamY) * Math.abs(t); lam.push(lift([x, y, onBack(x, y)])); }
+  addMesh(G, tinted(mergeGeometries([tube(coronal, 0.07, 120, 6), tube(sag, 0.07, 60, 6), tube(lam, 0.07, 80, 6)])), MAT.skull, 'Sutures');
+
+  // Orbit rims, nasal bones, piriform aperture
+  const rims = [-1, 1].map(s => { const g = new THREE.TorusGeometry(ORBIT_R * 0.92, 0.2, 10, 48); g.scale(1, 0.9, 0.8); g.translate(s * EYE.x, EYE.y, onFront(s * EYE.x * 1.25, EYE.y) - 0.1); return g; });
+  addMesh(G, tinted(mergeGeometries(rims)), MAT.skull, 'Orbits');
+  addMesh(G, tinted(tube([[0, 1.0, 8.15], [0, 0, 8.5], [0, -0.9, 8.85]], 0.32, 20, 10)), MAT.skull, 'Nasal bones');
+  const pir = new THREE.TorusGeometry(0.85, 0.14, 8, 40); pir.scale(0.75, 1.25, 1); pir.translate(0, -2.3, 7.75);
+  addMesh(G, tinted(pir), MAT.skull, 'Nasal aperture');
+
+  // Zygomatic bodies + arches
+  const zyg = [-1, 1].flatMap(s => {
+    const body = new THREE.SphereGeometry(1, 20, 14); body.scale(1.05, 0.9, 0.75); body.translate(s * 4.4, -1.0, 5.7); body.deleteAttribute('uv');
+    const arch = tube([[s * 3.8, -0.9, 6.3], [s * 5.2, -1.2, 4.7], [s * 6.3, -1.0, 2.0], [s * 6.6, -0.8, -0.2]], 0.48, 40, 10); arch.deleteAttribute('uv');
+    return [body, arch];
+  });
+  addMesh(G, tinted(mergeGeometries(zyg)), MAT.skull, 'Zygomatic');
+
+  // Maxilla: curved shell carrying the upper teeth
+  const maxG = new THREE.CylinderGeometry(3.9, 3.6, 3.4, 40, 4, true, -1.3, 2.6); maxG.translate(0, -4.3, 3.75);
+  addMesh(G, tinted(maxG), MAT.skullPlate, 'Maxilla');
+
+  // Teeth: two arches of 14 capsules (wider molars at the back)
+  const teeth = [];
+  for (const [yy, rad, cz2] of [[-5.75, 3.1, 4.3], [-6.55, 2.95, 4.2]]) {
+    for (let i = 0; i < 14; i++) {
+      const a = (-78 + 156 * i / 13) * Math.PI / 180, molar = Math.abs(a) > 0.75;
+      const g = new THREE.CapsuleGeometry(0.26, 0.62, 4, 10); g.scale(molar ? 1.6 : 0.95, 1, molar ? 1.3 : 0.7);
+      g.rotateY(a); g.translate(rad * Math.sin(a) * (1 + 0.08 * Math.abs(Math.sin(a))), yy, cz2 + rad * Math.cos(a));
+      teeth.push(g);
+    }
+  }
+  addMesh(G, tinted(mergeGeometries(teeth), undefined, true), MAT.skull, 'Teeth');
+
+  // Mandible: lower border + alveolar/ramus edge tubes with a plate between, condyles
+  const lower = mirrorPts([[-5.9, -1.4, -0.4], [-5.7, -4.0, -0.2], [-5.1, -7.6, 0.4], [-4.0, -8.8, 3.0], [-2.2, -9.6, 5.9], [0, -9.9, 7.2]]);
+  const upper = mirrorPts([[-4.9, -2.0, 1.4], [-4.8, -4.4, 1.9], [-4.4, -6.6, 2.8], [-3.2, -7.0, 4.8], [-1.6, -7.1, 6.6], [0, -7.1, 7.3]]);
+  const mand = [tube(lower, 0.5, 200, 12), tube(upper, 0.34, 200, 10)];
+  mand.forEach(g => g.deleteAttribute('uv'));
+  for (const s of [-1, 1]) { const c = new THREE.SphereGeometry(1, 16, 12); c.scale(0.9, 0.5, 0.55); c.translate(s * 5.9, -1.3, -0.4); c.deleteAttribute('uv'); mand.push(c); }
+  addMesh(G, tinted(mergeGeometries(mand)), MAT.skull, 'Mandible');
+  addMesh(G, tinted(ribbon(lower, upper)), MAT.skullPlate, 'Mandible plate');
+
+  // Cervical spine (C1–C7): body + spinous + transverse processes
+  const spine = [];
+  for (let i = 0; i < 7; i++) {
+    const y = -4.2 - i * 1.4, z = -2.4 - i * 0.12;
+    const body = new THREE.CylinderGeometry(0.85, 0.85, 0.8, 20); body.translate(0, y, z);
+    const sp = new THREE.BoxGeometry(0.4, 0.45, 1.7); sp.rotateX(0.35); sp.translate(0, y - 0.2, z - 1.7);
+    const tr = new THREE.BoxGeometry(2.8, 0.35, 0.55); tr.translate(0, y, z - 0.6);
+    [body, sp, tr].forEach(g => g.deleteAttribute('uv'));
+    spine.push(body, sp, tr);
+  }
+  addMesh(G, tinted(mergeGeometries(spine)), MAT.skull, 'Cervical spine', { fitIgnore: true });
+}
+
+function buildBrain(G) {
+  // Lobe colouring (head-frame coords). Central sulcus slants back as it rises.
+  const centralZ = y => -1.5 + (10.5 - y) * 0.43;
+  const lobeOf = (x, y, z) => {
+    if (z < -6.3 + 0.15 * (y - 5)) return 'occipital';
+    if (y < 3.0 + 0.18 * z && z > -6.2) return 'temporal';
+    return z > centralZ(y) ? 'frontal' : 'parietal';
+  };
+  const LOBE = { frontal: new THREE.Color(0xff9fb0), parietal: new THREE.Color(0xffc48a), temporal: new THREE.Color(0x9fd2ff), occipital: new THREE.Color(0xc2a6ff) };
+
+  for (const side of [-1, 1]) {
+    const C = new V3(side * 2.3, 5.0, -1.0), R = new V3(3.7, 5.4, 8.0), nrm = new V3();
+    const g = deform(weldedSphere(180, 120), v => {
+      let { x, y, z } = v;
+      if (x * side < 0) x *= 0.55;                       // flat medial face (longitudinal fissure)
+      if (y < 0) y *= 0.62;                              // flatter base
+      const lat = Math.max(0, x * side);
+      y -= 0.5 * lat * Math.exp(-(((z - 0.2) / 0.38) ** 2)) * smooth(0.3, -0.6, y);   // temporal lobe droops
+      if (z > 0.5) x *= 1 - 0.12 * (z - 0.5) / 0.5;     // narrower frontal pole
+      v.set(C.x + x * R.x, C.y + y * R.y, C.z + z * R.z);
+      nrm.copy(v).sub(C).normalize();
+      // Gyri & sulci: thin grooves where the noise crosses zero, plus gentle bumps.
+      const q = 0.78, n1 = noise3(v.x * q, v.y * q, v.z * q), n2 = noise3(v.x * 1.7 + 9, v.y * 1.7, v.z * 1.7);
+      let disp = -0.42 * Math.exp(-(n1 * n1) / 0.004) + 0.1 * n2;
+      // Major landmarks: central sulcus and lateral (Sylvian) fissure
+      if (v.y > 3) disp -= 0.5 * Math.exp(-((v.z - centralZ(v.y)) ** 2) / 0.06) * smooth(3, 5, v.y);
+      if (lat > 0.3 && v.z > -3.5 && v.z < 4.5) disp -= 0.65 * Math.exp(-((v.y - (3.0 + 0.18 * v.z)) ** 2) / 0.08);
+      if (Math.abs(v.x) > 0.4) v.addScaledVector(nrm, disp);
+    });
+    addMesh(G, tinted(g, (v, c) => c.copy(LOBE[lobeOf(v.x, v.y, v.z)])), MAT.brain, side > 0 ? 'Left hemisphere' : 'Right hemisphere');
+  }
+
+  // Cerebellum with horizontal folia and a vermis groove
+  const cb = deform(weldedSphere(96, 64), v => {
+    const ang = Math.atan2(v.y, v.z);
+    const s = 1 + 0.035 * Math.sin(ang * 30) - 0.12 * Math.exp(-(v.x * v.x) / 0.02);
+    v.set(v.x * 4.4 * s, 0.2 + v.y * 2.4 * s, -6.4 + v.z * 2.7 * s);
+  });
+  addMesh(G, tinted(cb, new THREE.Color(0xf6c3d8)), MAT.brain, 'Cerebellum');
+
+  // Brainstem (midbrain → pons → medulla)
+  const bs = new THREE.CylinderGeometry(1.15, 0.8, 7.2, 24, 12); bs.deleteAttribute('uv');
+  deform(bs, v => { const t = (v.y + 3.6) / 7.2; v.x *= 1 + 0.35 * Math.exp(-((t - 0.55) ** 2) / 0.02); v.z *= 1 + 0.45 * Math.exp(-((t - 0.55) ** 2) / 0.02); });
+  bs.rotateX(-0.2); bs.translate(0, -0.9, -2.5);
+  addMesh(G, tinted(bs, new THREE.Color(0xffd7c4)), MAT.brain, 'Brainstem');
+}
+
+function buildMuscles(G) {
+  const C = CR.c, R = CR.r;
+  for (const s of [-1, 1]) {
+    const sg = (u0, u1) => s > 0 ? [u0, u1] : [-u1, -u0];
+    // Temporalis: fan over the temple, converging down toward the jaw
+    addMesh(G, tinted(ellipsoidPatch(C, R, ...sg(40, 125), -12, 42, 1.035, 0.55)), MAT.musclePatch, 'Temporalis');
+    // Masseter: thick slab from cheekbone to the angle of the jaw
+    addMesh(G, tinted(capsuleBetween([s * 5.55, -1.6, 3.1], [s * 5.25, -7.3, 2.4], 1.15, 0.5)), MAT.muscles, 'Masseter');
+    // Zygomaticus major: cheekbone → corner of the mouth
+    addMesh(G, tinted(capsuleBetween([s * 4.6, -1.5, 6.1], [s * 2.3, -6.0, 7.6], 0.34)), MAT.muscles, 'Zygomaticus major');
+    // Buccinator (cheek)
+    const bu = new THREE.SphereGeometry(1, 20, 14); bu.scale(0.4, 1.3, 1.6); bu.translate(s * 4.1, -5.2, 5.4);
+    addMesh(G, tinted(bu), MAT.muscles, 'Buccinator');
+    // Orbicularis oculi (ring around the eye)
+    const oo = new THREE.TorusGeometry(2.0, 0.42, 10, 48); oo.scale(1, 0.85, 0.5); oo.translate(s * EYE.x, EYE.y, 7.05);
+    addMesh(G, tinted(oo), MAT.muscles, 'Orbicularis oculi');
+    // Sternocleidomastoid: mastoid → sternum (down the neck)
+    addMesh(G, tinted(capsuleBetween([s * 5.6, -3.0, -2.2], [s * 1.0, -17.0, 3.0], 0.9)), MAT.muscles, 'Sternocleidomastoid', { fitIgnore: true });
+    // Eyeball (soft tissue lives in this layer)
+    const eye = new THREE.SphereGeometry(EYE.r, 28, 20); eye.translate(s * EYE.x, EYE.y, EYE.z);
+    addMesh(G, tinted(eye), MAT.eye, 'Eyeball');
+  }
+  // Frontalis over the forehead
+  addMesh(G, tinted(ellipsoidPatch(C, R, -42, 42, -5, 52, 1.03, 0)), MAT.musclePatch, 'Frontalis');
+  // Orbicularis oris (around the mouth)
+  const or = new THREE.TorusGeometry(1.75, 0.45, 10, 48); or.scale(1, 0.55, 0.6); or.translate(0, -6.3, 8.0);
+  addMesh(G, tinted(or), MAT.muscles, 'Orbicularis oris');
+}
+
+// Label anchors (head frame, cm). n = optional outward normal used to hide labels on the far side of the head.
+const HEAD_LABELS = [
+  { t: 'Frontal bone', l: 'skull', p: [0, 7.5, 7.2] }, { t: 'Parietal bone', l: 'skull', p: [5.6, 8.0, -2.5] },
+  { t: 'Temporal bone', l: 'skull', p: [6.9, 1.5, -1.0] }, { t: 'Occipital bone', l: 'skull', p: [0, 3.0, -10.2] },
+  { t: 'Orbit', l: 'skull', p: [3.2, 2.6, 6.9] }, { t: 'Nasal bone', l: 'skull', p: [0, 0, 8.6] },
+  { t: 'Zygomatic bone', l: 'skull', p: [4.7, -1.0, 6.2] }, { t: 'Maxilla', l: 'skull', p: [-2.6, -4.3, 7.0] },
+  { t: 'Mandible', l: 'skull', p: [3.8, -8.9, 3.6] }, { t: 'Teeth', l: 'skull', p: [-1.6, -6.1, 7.2] },
+  { t: 'Cervical spine', l: 'skull', p: [1.3, -9.0, -2.6], n: [1, 0, -0.3] },
+  { t: 'Frontal lobe', l: 'brain', p: [5.0, 6.7, 4.5] }, { t: 'Parietal lobe', l: 'brain', p: [5.2, 8.4, -3.4] },
+  { t: 'Temporal lobe', l: 'brain', p: [5.7, 1.8, 0.6] }, { t: 'Occipital lobe', l: 'brain', p: [3.7, 5.6, -8.6] },
+  { t: 'Cerebellum', l: 'brain', p: [3.9, 0.2, -7.0] }, { t: 'Brainstem', l: 'brain', p: [1.0, -2.6, -2.8], n: [1, 0, 0] },
+  { t: 'Frontalis', l: 'muscles', p: [-1.7, 7.4, 7.4] }, { t: 'Temporalis', l: 'muscles', p: [7.1, 4.5, 1.0] },
+  { t: 'Masseter', l: 'muscles', p: [5.9, -4.6, 2.8] }, { t: 'Zygomaticus major', l: 'muscles', p: [-3.9, -3.6, 7.1] },
+  { t: 'Orbicularis oculi', l: 'muscles', p: [-5.2, 0.0, 6.6] }, { t: 'Orbicularis oris', l: 'muscles', p: [1.9, -6.4, 8.1] },
+  { t: 'Buccinator', l: 'muscles', p: [-4.4, -5.4, 5.6] }, { t: 'Sternocleidomastoid', l: 'muscles', p: [4.2, -10.0, 0.4] },
+  { t: 'Eyeball', l: 'muscles', p: [3.2, 0.6, 7.35] },
+];
+
+/* =====================================================================
+   §5b REAL ANATOMY PACK — BodyParts3D meshes already expressed in the head
+   frame (cm), aligned to MediaPipe's canonical face by tools/build-pack.mjs.
+   Positions are uint16-quantized per part; normals are rebuilt here.
+   ===================================================================== */
+// Built-in models were sketched with slightly different proportions; this maps them onto the pack's frame.
+const PROC_OFFSET = new V3(0, 1.0, -1.5), PROC_SCALE = 1.07;
+// Shapes that are approximations either way (BodyParts3D has no face muscles): labelled in italics.
+const SUPP = /Temporalis|Masseter|Zygomaticus|Buccinator|Orbicularis|Frontalis/;
+let packGeos = [];
+if (PACK) {
+  try {
+    const bin = atob(PACK.data), u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const ab = u8.buffer;
+    packGeos = PACK.parts.map(p => {
+      const q = new Uint16Array(ab, p.po, p.v * 3), pos = new Float32Array(p.v * 3);
+      for (let i = 0; i < p.v * 3; i++) { const k = i % 3; pos[i] = p.b[k] + q[i] / 65535 * (p.b[k + 3] - p.b[k]); }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.setIndex(new THREE.BufferAttribute(p.w === 4 ? new Uint32Array(ab, p.io, p.i) : new Uint16Array(ab, p.io, p.i), 1));
+      return tinted(g, new THREE.Color(...p.c));
+    });
+    const byLayer = { skull: [], brain: [], muscles: [], eyes: [], approx: [] };
+    PACK.parts.forEach((p, i) => byLayer[p.a ? 'approx' : p.l]?.push(packGeos[i]));
+    addMesh(real.skull, mergeGeometries(byLayer.skull), MAT.real, 'BodyParts3D skull');
+    addMesh(real.brain, mergeGeometries(byLayer.brain), MAT.realBrain, 'BodyParts3D brain');
+    addMesh(real.muscles, mergeGeometries(byLayer.muscles), MAT.realMuscle, 'BodyParts3D muscles');
+    addMesh(real.muscles, mergeGeometries(byLayer.eyes), MAT.realEye, 'BodyParts3D eyes');
+    if (byLayer.approx.length) addMesh(real.muscles, mergeGeometries(byLayer.approx), MAT.approx, 'Approximate face muscles');
+  } catch (e) { console.error('Anatomy pack failed to load', e); }
+}
+
+// Real hand bones: each bone is mapped from its rest segment (between two of the 21 joints) onto the
+// tracked segment. Roll comes from the knuckle line (index MCP → little-finger MCP).
+const _e1 = new V3(), _e2 = new V3(), _e3 = new V3(), _M1 = new THREE.Matrix4(), _M2 = new THREE.Matrix4();
+function handFrame(A, B, side, out) {
+  _e1.subVectors(B, A).normalize();
+  _e2.copy(side).addScaledVector(_e1, -side.dot(_e1));
+  if (_e2.lengthSq() < 1e-8) _e2.set(0, 0, 1).cross(_e1);
+  _e2.normalize(); _e3.crossVectors(_e1, _e2);
+  return out.makeBasis(_e1, _e2, _e3);
+}
+let REAL_HANDS = null;
+if (PACK?.hands && packGeos.length) {
+  REAL_HANDS = {};
+  for (const sd of ['L', 'R']) {
+    const H = PACK.hands[sd], Rj = H.rest.map(a => new V3(...a)), side = Rj[5].clone().sub(Rj[17]);
+    const restInv = (a, b) => handFrame(Rj[a], Rj[b], side, new THREE.Matrix4()).transpose().multiply(new THREE.Matrix4().makeTranslation(-Rj[a].x, -Rj[a].y, -Rj[a].z));
+    REAL_HANDS[sd] = {
+      rest: Rj, palmLen: Rj[0].distanceTo(Rj[9]), palmInv: restInv(0, 9),
+      bones: H.bones.map(([pi, a, b]) => ({ geo: packGeos[pi], a, b, restLen: Rj[a].distanceTo(Rj[b]), restInv: restInv(a, b) })),
+    };
+  }
+}
+/** Which hand model (L/R) fits these 21 joints better? Used by the demo; live tracking uses MediaPipe's label. */
+function bestSide(J) {
+  let best = 'R', bestErr = Infinity; const side = new V3().subVectors(J[5], J[17]), v = new V3();
+  for (const sd of ['L', 'R']) {
+    const H = REAL_HANDS[sd], sh = J[0].distanceTo(J[9]) / H.palmLen;
+    handFrame(J[0], J[9], side, _M1); _M2.makeScale(sh, sh, sh); _M1.multiply(_M2).setPosition(J[0]).multiply(H.palmInv);
+    let err = 0; for (let i = 1; i < 21; i++) err += v.copy(H.rest[i]).applyMatrix4(_M1).distanceTo(J[i]);
+    if (err < bestErr) { bestErr = err; best = sd; }
+  }
+  return best;
+}
+
+/* =====================================================================
+   §6 HAND BONE RIG — 21 MediaPipe joints → 19 long bones + 8 carpals +
+   radius/ulna stubs. Bone meshes are stretched between joints each frame.
+   ===================================================================== */
+const BONE_GEO = (() => {  // unit bone along +Y (0→1): flared ends, slim shaft, closed caps
+  const pts = [];
+  for (let i = 0; i <= 32; i++) {
+    const t = i / 32, e = Math.abs(2 * t - 1);
+    const shaft = 0.6 + 0.4 * Math.pow(e, 4);
+    const cap = Math.sqrt(Math.max(0, 1 - Math.pow(Math.max(0, e - 0.82) / 0.18, 2)));
+    pts.push(new THREE.Vector2(Math.max(0.0001, shaft * cap), t));
+  }
+  const g = new THREE.LatheGeometry(pts, 18); g.deleteAttribute('uv');
+  return tinted(mergeVertices(g));
+})();
+const CARPAL_GEO = tinted(weldedSphere(16, 12));
+const FINGERS = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+const HAND_LABELS = [
+  ['idxD', 'Distal phalanx'], ['idxM', 'Middle phalanx'], ['idxP', 'Proximal phalanx'], ['idxMC', 'Metacarpal'],
+  ['thumb', 'Thumb (pollex)'], ['carp', 'Carpal bones'], ['rad', 'Radius'], ['uln', 'Ulna'],
+];
+const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+class HandRig {
+  constructor() {
+    this.group = new THREE.Group(); handRoot.add(this.group);
+    this.simple = new THREE.Group(); this.group.add(this.simple);          // procedural bones
+    this.long = Array.from({ length: 21 }, () => this.simple.add(new THREE.Mesh(BONE_GEO, MAT.hand)).children.at(-1));
+    this.carpals = Array.from({ length: 8 }, () => this.simple.add(new THREE.Mesh(CARPAL_GEO, MAT.hand)).children.at(-1));
+    this.side = 'R';                                                        // 'L' | 'R' (subject's hand)
+    this.real = {};                                                         // BodyParts3D bones, one set per side
+    if (REAL_HANDS) for (const sd of ['L', 'R']) {
+      const g = new THREE.Group(); g.visible = false; this.group.add(g);
+      this.real[sd] = { group: g, meshes: REAL_HANDS[sd].bones.map(b => { const m = new THREE.Mesh(b.geo, MAT.hand); m.matrixAutoUpdate = false; g.add(m); return m; }) };
+    }
+    this._s = new V3();
+    this.J = Array.from({ length: 21 }, () => new V3());        // smoothed joints (camera space, cm)
+    this.T = Array.from({ length: 21 }, () => new V3());        // latest measured joints
+    this.img = [];                                                // latest normalized image landmarks (debug)
+    this.seen = -1e9; this.fresh = true;
+    this.anchors = Object.fromEntries(HAND_LABELS.map(([k]) => [k, new V3()]));
+    this._a = new V3(); this._b = new V3(); this._d = new V3();
+  }
+  setTarget(points, now) {
+    points.forEach((p, i) => this.T[i].copy(p));
+    if (now - this.seen > 400) this.fresh = true;   // re-acquired: snap instead of gliding in
+    this.seen = now;
+  }
+  bone(mesh, a, b, r) {
+    const d = this._d.subVectors(b, a), len = d.length() || 1e-4;
+    mesh.position.copy(a); mesh.quaternion.setFromUnitVectors(UP, d.divideScalar(len)); mesh.scale.set(r, len, r);
+  }
+  update(k) {
+    const { J, T } = this;
+    for (let i = 0; i < 21; i++) this.fresh ? J[i].copy(T[i]) : J[i].lerp(T[i], k);
+    this.fresh = false;
+    const L = J[0].distanceTo(J[9]), A = this._a, B = this._b, lerp = (p, q, t, o) => o.lerpVectors(p, q, t);
+    let n = 0;
+    // Thumb: metacarpal, proximal, distal (no middle phalanx)
+    this.bone(this.long[n++], J[1], J[2], 0.075 * L);
+    this.bone(this.long[n++], J[2], J[3], 0.062 * L);
+    this.bone(this.long[n++], J[3], lerp(J[3], J[4], 0.82, B), 0.054 * L);
+    this.anchors.thumb.lerpVectors(J[2], J[3], 0.5);
+    // Fingers: metacarpal, proximal, middle, distal (tip landmark is skin, so trim)
+    FINGERS.forEach(([m, p, d, t], f) => {
+      this.bone(this.long[n++], lerp(J[0], J[m], 0.24, A), J[m], 0.056 * L);
+      if (f === 0) this.anchors.idxMC.lerpVectors(A, J[m], 0.55);
+      this.bone(this.long[n++], J[m], J[p], 0.06 * L);
+      this.bone(this.long[n++], J[p], J[d], 0.05 * L);
+      this.bone(this.long[n++], J[d], lerp(J[d], J[t], 0.8, B), 0.044 * L);
+      if (f === 0) { this.anchors.idxP.lerpVectors(J[m], J[p], 0.5); this.anchors.idxM.lerpVectors(J[p], J[d], 0.5); this.anchors.idxD.lerpVectors(J[d], J[t], 0.45); }
+    });
+    // Forearm stubs: continue past the wrist, away from the middle knuckle
+    const fore = this._d.subVectors(J[0], J[9]).normalize().clone();
+    const rs = lerp(J[0], J[1], 0.25, new V3()), us = lerp(J[0], J[17], 0.15, new V3());
+    this.bone(this.long[n++], rs, rs.clone().addScaledVector(fore, L * 1.6), 0.11 * L);
+    this.bone(this.long[n++], us, us.clone().addScaledVector(fore, L * 1.65), 0.09 * L);
+    this.anchors.rad.copy(rs).addScaledVector(fore, L * 0.6);
+    this.anchors.uln.copy(us).addScaledVector(fore, L * 0.75);
+    // Carpals: proximal row (scaphoid→pisiform) and distal row (trapezium→hamate)
+    const R0 = lerp(J[0], J[1], 0.3, new V3()), U0 = lerp(J[0], J[17], 0.12, new V3());
+    const R1 = lerp(J[0], J[1], 0.8, new V3()), U1 = lerp(J[0], J[17], 0.3, new V3());
+    this.anchors.carp.set(0, 0, 0);
+    for (let i = 0; i < 8; i++) {
+      const row = i < 4, t = (i % 4) / 3, c = this.carpals[i];
+      c.position.lerpVectors(row ? R0 : R1, row ? U0 : U1, t);
+      c.scale.setScalar(0.085 * L * (row ? 1 : 0.95));
+      this.anchors.carp.add(c.position);
+    }
+    this.anchors.carp.multiplyScalar(1 / 8);
+
+    // Real BodyParts3D bones
+    const useReal = S.handModel === 'real' && REAL_HANDS;
+    this.simple.visible = !useReal;
+    for (const sd in this.real) this.real[sd].group.visible = false;
+    if (useReal) {
+      const sd = S.swapHands ? (this.side === 'L' ? 'R' : 'L') : this.side;
+      const H = REAL_HANDS[sd], set = this.real[sd]; set.group.visible = true;
+      const side = this._s.subVectors(J[5], J[17]), sh = L / H.palmLen;
+      H.bones.forEach((b, i) => {
+        const Ja = J[b.a], Jb = J[b.b], m = set.meshes[i].matrix;
+        handFrame(Ja, Jb, side, _M1); _M2.makeScale(Ja.distanceTo(Jb) / b.restLen, sh, sh);
+        m.multiplyMatrices(_M1, _M2).setPosition(Ja).multiply(b.restInv);
+      });
+    }
+  }
+}
+const UP = new V3(0, 1, 0);
+const hands = [new HandRig(), new HandRig()];
+
+/* =====================================================================
+   §7 TRACKING — MediaPipe Face Landmarker (478 points) + Hand Landmarker
+   (21 points/hand), then landmarks → camera-space centimetres.
+   ===================================================================== */
+let faceLm = null, handLm = null, stream = null, tracking = false, demo = false;
+let lastVideoTime = -1;
+const face = { pos: new V3(), quat: new THREE.Quaternion(), tPos: new V3(), tQuat: new THREE.Quaternion(), seen: -1e9, fresh: true, img: null };
+
+async function initTracking() {
+  setStatus('Loading tracker…', 'warn');
+  const vision = await import(CONFIG.mpBundle).catch(() => { throw new Error("Couldn't load the tracking library. Check the internet connection, or start the app with the launcher."); });
+  const files = await vision.FilesetResolver.forVisionTasks(CONFIG.mpWasm);
+  // Fetch a model from the first source that answers (official URL, then bundled copy).
+  const fetchModel = async (srcs) => {
+    let last;
+    for (const u of [].concat(srcs)) {
+      if (!window.XRAY_LOCAL && !/^https?:/.test(u)) continue;   // local files can't be fetched from file://
+      try { const r = await fetch(u); if (r.ok) return new Uint8Array(await r.arrayBuffer()); last = new Error(r.status + ' ' + u); }
+      catch (e) { last = e; }
+    }
+    throw last || new Error('no model source');
+  };
+  setStatus('Downloading tracking models…', 'warn');
+  const [faceBuf, handBuf] = await Promise.all([fetchModel(CONFIG.faceModel), fetchModel(CONFIG.handModel)])
+    .catch(() => { throw new Error("Couldn't download the face/hand tracking models. Check the internet connection, or start the app with the launcher so it can use its bundled copies."); });
+  const make = async (Cls, buf, extra, delegate) => Cls.createFromOptions(files, { baseOptions: { modelAssetBuffer: buf, delegate }, runningMode: 'VIDEO', ...extra });
+  const both = async (delegate) => Promise.all([
+    make(vision.FaceLandmarker, faceBuf, { numFaces: 1, outputFaceBlendshapes: false }, delegate),
+    make(vision.HandLandmarker, handBuf, { numHands: CONFIG.maxHands }, delegate),
+  ]);
+  try { [faceLm, handLm] = await both('GPU'); }
+  catch (e) {
+    console.warn('GPU delegate failed, trying CPU', e);
+    try { [faceLm, handLm] = await both('CPU'); }
+    catch (e2) { console.error(e2); throw new Error("The face/hand tracker couldn't start in this browser. Try the latest Chrome or Edge."); }
+  }
+}
+
+async function startCamera(deviceId) {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: deviceId ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                    : { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+  });
+  video.srcObject = stream;
+  await video.play();
+  layout();
+  // Populate camera picker (labels are only available after permission)
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const cur = stream.getVideoTracks()[0].getSettings().deviceId;
+    $('#camSelect').innerHTML = cams.map((c, i) => `<option value="${c.deviceId}" ${c.deviceId === cur ? 'selected' : ''}>${c.label || 'Camera ' + (i + 1)}</option>`).join('');
+  } catch (e) {}
+}
+
+const _a = new V3(), _b = new V3(), _c = new V3(), _t = new V3(), _n = new V3(), _m = new THREE.Matrix4();
+
+/**
+ * Face pose. Landmarks are in pixel units (x, y, z with z on the x scale).
+ * The 234↔454 face width fixes the scale (cm per pixel) and so the distance.
+ * The head frame is built from the face width axis and the forehead→chin axis.
+ */
+function solveFace(lm, W, H, f, now) {
+  const pz = i => _t.set(lm[i].x * W, lm[i].y * H, lm[i].z * W);
+  const Lpx = pz(234).clone().distanceTo(pz(454)); if (Lpx < 2) return;
+  const s = CONFIG.faceWidthCm / Lpx, D = f * s;
+  const P = (i, o) => o.set((lm[i].x * W - W / 2) * s, -(lm[i].y * H - H / 2) * s, -D - lm[i].z * W * s);
+  let A = P(234, _a), B = P(454, _b);
+  const top = P(10, new V3()), chin = P(152, new V3()), nose = P(1, new V3());
+  const origin = new V3().addVectors(A, B).multiplyScalar(0.5);
+  const x = new V3().subVectors(B, A).normalize(), up = new V3().subVectors(top, chin);
+  let z = new V3().crossVectors(x, up).normalize();
+  if (z.dot(_n.subVectors(nose, origin)) < 0) { x.negate(); z.negate(); }   // guard against index-side convention
+  const y = new V3().crossVectors(z, x);
+  face.tQuat.setFromRotationMatrix(_m.makeBasis(x, y, z));
+  face.tPos.copy(origin);
+  if (now - face.seen > 500) face.fresh = true;
+  face.seen = now; face.img = lm;
+}
+
+/**
+ * Hand pose. World landmarks (metres) give true hand size; image landmarks
+ * give position. Their ratio gives cm-per-pixel, hence depth.
+ */
+function solveHand(rig, lm, wl, W, H, f, now) {
+  const px = (i, o) => o.set(lm[i].x * W, lm[i].y * H, lm[i].z * W);
+  const perim = (get) => { const p0 = get(0, new V3()), p5 = get(5, new V3()), p17 = get(17, new V3()); return p0.distanceTo(p5) + p0.distanceTo(p17) + p5.distanceTo(p17); };
+  const Lpx = perim(px); if (Lpx < 2) return;
+  const Lcm = wl ? perim((i, o) => o.set(wl[i].x, wl[i].y, wl[i].z).multiplyScalar(100)) : 24;
+  const s = Lcm / Lpx, D = f * s;
+  const pts = lm.map(p => new V3((p.x * W - W / 2) * s, -(p.y * H - H / 2) * s, -D - p.z * W * s));
+  rig.setTarget(pts, now); rig.img = lm;
+}
+
+function detect(now) {
+  if (!tracking || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const W = video.videoWidth, H = video.videoHeight, f = focalPx(H);
+  if (S.mode === 'head' && faceLm) {
+    const r = faceLm.detectForVideo(video, now);
+    if (r.faceLandmarks?.length) solveFace(r.faceLandmarks[0], W, H, f, now);
+  }
+  if (handLm) {
+    const r = handLm.detectForVideo(video, now);
+    const used = new Set();
+    (r.landmarks || []).forEach((lm, i) => {
+      const side = (r.handedness || r.handednesses)?.[i]?.[0]?.categoryName;
+      let slot = side === 'Left' ? 0 : 1;
+      if (used.has(slot)) slot = 1 - slot;
+      used.add(slot);
+      hands[slot].side = side === 'Left' ? 'L' : 'R';
+      solveHand(hands[slot], lm, r.worldLandmarks?.[i], W, H, f, now);
+    });
+  }
+}
+
+// --- Demo / attract mode: synthetic head + waving hand (no camera needed) ---
+const DEMO_HAND = [[0,0],[-2.2,1.4],[-3.6,3.2],[-4.6,5.0],[-5.4,6.4],[-2.0,8.6],[-2.3,12.4],[-2.45,14.6],[-2.55,16.6],
+  [0,9.0],[0,13.2],[0,15.7],[0,17.8],[1.9,8.5],[2.1,12.3],[2.25,14.6],[2.35,16.5],[3.6,7.6],[4.1,10.6],[4.4,12.4],[4.6,14.0]].map(([x, y]) => new V3(x, y, 0));
+function updateDemo(now) {
+  const t = now / 1000;
+  face.tPos.set(0, -1, -62);
+  face.tQuat.setFromEuler(new THREE.Euler(0.12 * Math.sin(t * 0.7), 0.6 * Math.sin(t * 0.45), 0.05 * Math.sin(t * 0.9)));
+  face.seen = now;
+  // Hand: curl fingers in a wave, sweep around
+  const pts = DEMO_HAND.map(v => v.clone());
+  FINGERS.forEach(([m, p, d, tip], fi) => {
+    const th = 0.35 * (0.5 + 0.5 * Math.sin(t * 1.6 + fi * 0.7));
+    let prev = pts[m];
+    [p, d, tip].forEach((j, k) => {
+      const seg = DEMO_HAND[j].clone().sub(DEMO_HAND[[m, p, d][k]]).applyAxisAngle(new V3(1, 0, 0), th * (k + 1));
+      pts[j] = prev.clone().add(seg); prev = pts[j];
+    });
+  });
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.25, 0.4 * Math.sin(t * 0.6), 0.25 * Math.sin(t * 0.9) - 0.15));
+  pts.forEach(v => v.applyQuaternion(q));
+  let base;
+  if (S.mode === 'hand') base = new V3(0, -9, -45);
+  else if (S.lens) base = new V3(6 * Math.sin(t * 0.8), 1 + 6 * Math.cos(t * 0.55), -50).sub(pts[8]);   // fingertip scans the face
+  else base = new V3(-17 + 5 * Math.sin(t * 0.5), -16 + 4 * Math.cos(t * 0.6), -55);
+  hands[0].setTarget(pts.map(v => v.add(base)), now);
+  if (REAL_HANDS) hands[0].side = bestSide(hands[0].T);
+  hands[0].img = hands[0].T.map(v => { const p = v.clone().project(camera); return { x: (p.x + 1) / 2, y: (1 - p.y) / 2 }; });
+}
+
+/* =====================================================================
+   §8 LABELS, LENS, DEBUG OVERLAY
+   ===================================================================== */
+const labelEls = [];
+function makeLabel(text, layer) {
+  const el = document.createElement('div'); el.className = 'lbl ' + layer;
+  el.innerHTML = `<i></i><span>${text}</span>`; labelLayer.appendChild(el);
+  return el;
+}
+const HEAD_CENTER = new V3(0, 3, -1);
+// set: 'proc' (built-in models) or 'real' (BodyParts3D pack); approximate shapes get italic labels
+const labelDefs = [];
+HEAD_LABELS.forEach(d => {
+  const pos = new V3(...d.p), nrm = d.n ? new V3(...d.n).normalize() : pos.clone().sub(HEAD_CENTER).normalize();
+  labelDefs.push({ ...d, set: 'proc', nrm, pos: pos.multiplyScalar(PROC_SCALE).add(PROC_OFFSET), el: makeLabel(d.t, d.l + (SUPP.test(d.t) ? ' approx' : '')) });
+});
+if (packGeos.length) PACK.labels.forEach(d => labelDefs.push({ ...d, set: 'real', pos: new V3(...d.p), nrm: new V3(...d.n).normalize(), el: makeLabel(d.t, d.l + (d.a ? ' approx' : '')) }));
+const useRealHead = () => S.anatomy === 'real' && packGeos.length > 0;
+const handLabelEls = HAND_LABELS.map(([k, t]) => ({ key: k, el: makeLabel(t, 'hand') }));
+
+/** World point → stage-box pixels (un-mirrored element coordinates). */
+const _p = new V3();
+function toBox(v) { _p.copy(v).project(camera); return { x: (_p.x + 1) / 2 * box.w, y: (1 - _p.y) / 2 * box.h, front: _p.z < 1 }; }
+const placed = [];   // labels already drawn this frame (for overlap culling)
+function placeLabel(el, v, centerX, show) {
+  if (!show) { el.style.opacity = 0; return; }
+  const p = toBox(v); let x = p.x; let cx = centerX;
+  if (S.mirror) { x = box.w - x; cx = box.w - cx; }
+  const left = x < cx;
+  if (placed.some(q => q.left === left && Math.abs(q.y - p.y) < 17 && Math.abs(q.x - x) < 150)) { el.style.opacity = 0; return; }
+  placed.push({ x, y: p.y, left });
+  el.style.opacity = 1;
+  el.style.transform = `translate(${x.toFixed(1)}px,${p.y.toFixed(1)}px)`;
+  el.classList.toggle('left', left);
+}
+
+const _w = new V3(), _dir = new V3(), _toCam = new V3();
+function updateLabels(headVisible) {
+  placed.length = 0;
+  const headCenter = toBox(_w.copy(HEAD_CENTER).applyMatrix4(headFit.matrixWorld)).x;
+  const realHead = useRealHead();
+  for (const d of labelDefs) {
+    let show = S.labels && headVisible && S.layers[d.l] && (d.set === 'real') === realHead;
+    if (show) {
+      _w.copy(d.pos).applyMatrix4(headFit.matrixWorld);
+      _dir.copy(d.nrm).transformDirection(headFit.matrixWorld);
+      _toCam.copy(_w).negate().normalize();
+      if (_dir.dot(_toCam) < -0.15) show = false;                                   // on the far side of the head
+      if (S.style === 'solid' && d.l === 'brain' && S.layers.skull) show = false;     // hidden inside an opaque skull
+      const yLocal = headFit.position.y + d.pos.y * headFit.scale.y;
+      if (S.cutMode === 'top' && yLocal < S.cutHeight) show = false;                  // cut away
+      if (S.cutMode === 'lower' && yLocal > S.cutHeight) show = false;
+      if (show && S.lens && !lensInfo.on) show = false;
+      if (show && S.lens && lensInfo.on) { const p = toBox(_w); show = Math.hypot(p.x - lensInfo.x, p.y - lensInfo.y) < lensInfo.r; }
+    }
+    placeLabel(d.el, _w, headCenter, show);
+  }
+  // Hand labels on the first visible hand
+  const rig = hands.find(h => h.group.visible);
+  const hc = rig ? toBox(rig.J[9]).x : 0;
+  for (const h of handLabelEls) placeLabel(h.el, rig ? rig.anchors[h.key] : _w, hc, !!(rig && S.labels && S.layers.hand));
+}
+
+// Lens: follows the smoothed index fingertip of the first visible hand.
+const lensInfo = { on: false, x: 0, y: 0, r: 0 };
+function updateLens() {
+  lensInfo.on = false;
+  if (S.lens && S.mode === 'head') {
+    const rig = hands.find(h => h.group.visible);
+    if (rig) { const p = toBox(rig.J[8]); Object.assign(lensInfo, { on: true, x: p.x, y: p.y, r: S.lensSize }); }
+  }
+  // Shader lens uses drawing-buffer pixels with origin bottom-left
+  if (S.lens && S.mode === 'head') headLens.value.set(lensInfo.x * DPR, (box.h - lensInfo.y) * DPR, (lensInfo.on ? lensInfo.r : 0.0001) * DPR, 1);
+  else headLens.value.set(0, 0, 0, 0);
+}
+
+function drawOverlay() {
+  dbg.setTransform(DPR, 0, 0, DPR, 0, 0);
+  dbg.clearRect(0, 0, box.w, box.h);
+  if (lensInfo.on) {   // lens ring
+    dbg.strokeStyle = 'rgba(79,209,255,.9)'; dbg.lineWidth = 2;
+    dbg.beginPath(); dbg.arc(lensInfo.x, lensInfo.y, lensInfo.r, 0, Math.PI * 2); dbg.stroke();
+    dbg.strokeStyle = 'rgba(79,209,255,.35)'; dbg.lineWidth = 1;
+    dbg.beginPath(); dbg.arc(lensInfo.x, lensInfo.y, lensInfo.r + 6, 0, Math.PI * 2); dbg.stroke();
+  }
+  if (!S.debug) return;
+  const now = performance.now();
+  if (face.img && now - face.seen < 500 && S.mode === 'head') {
+    dbg.fillStyle = 'rgba(79,209,255,.85)';
+    for (const p of face.img) dbg.fillRect(p.x * box.w - 1, p.y * box.h - 1, 2, 2);
+    // head frame axes (X red, Y green, Z blue)
+    headRoot.updateMatrixWorld();
+    const o = toBox(_w.set(0, 0, 0).applyMatrix4(headRoot.matrixWorld));
+    [[8, 0, 0, '#ff5a5a'], [0, 8, 0, '#4dff88'], [0, 0, 8, '#5aa0ff']].forEach(([x, y, z, c]) => {
+      const e = toBox(_w.set(x, y, z).applyMatrix4(headRoot.matrixWorld));
+      dbg.strokeStyle = c; dbg.lineWidth = 2; dbg.beginPath(); dbg.moveTo(o.x, o.y); dbg.lineTo(e.x, e.y); dbg.stroke();
+    });
+  }
+  for (const rig of hands) {
+    if (!rig.group.visible || !rig.img?.length) continue;
+    dbg.strokeStyle = 'rgba(255,200,80,.9)'; dbg.lineWidth = 1.5;
+    for (const [a, b] of HAND_CONNECTIONS) { dbg.beginPath(); dbg.moveTo(rig.img[a].x * box.w, rig.img[a].y * box.h); dbg.lineTo(rig.img[b].x * box.w, rig.img[b].y * box.h); dbg.stroke(); }
+    rig.img.forEach((p, i) => { dbg.fillStyle = i === 8 ? '#ff4fd8' : '#ffd36b'; dbg.beginPath(); dbg.arc(p.x * box.w, p.y * box.h, 3.2, 0, Math.PI * 2); dbg.fill(); });
+  }
+}
+
+/* =====================================================================
+   §9 BODYPARTS3D IMPORTER
+   - Drop .obj/.stl/.glb files (+ optional parts list .txt for names).
+   - Part names are matched to layers by keyword (bone → skull, lobe → brain, muscle → muscles).
+   - All files share one source coordinate system, so one fit transform
+     (axis fix → uniform scale → align to built-in skull) is reused.
+   - Optional hosted manifest: assets/bodyparts3d/manifest.json
+       { "upAxis": "z", "flip": false,
+         "parts": [ { "file": "FJ3155.obj", "name": "frontal bone", "layer": "skull" } ] }
+   ===================================================================== */
+const partNames = new Map();
+let fitMatrix = null;
+
+function parsePartsList(text) {   // tolerant: any tab-separated line with an FJ/FMA id and a name
+  for (const line of text.split(/\r?\n/)) {
+    const cols = line.split('\t').map(c => c.trim()).filter(Boolean);
+    const ids = cols.filter(c => /^(FJ|FMA)\d+$/i.test(c)), names = cols.filter(c => /[a-z]{3}/i.test(c) && !/^(FJ|FMA)\d+$/i.test(c));
+    if (!ids.length || !names.length) continue;
+    const name = names.sort((a, b) => b.length - a.length)[0];
+    ids.forEach(id => { if (!partNames.has(id.toUpperCase())) partNames.set(id.toUpperCase(), name); });
+  }
+}
+function classify(name) {
+  const n = name.toLowerCase();
+  if (/brain|lobe|gyrus|cerebr|cerebell|pons|medulla|thalam|hippocamp|ventric|callosum|midbrain|insula|cortex|brainstem/.test(n)) return 'brain';
+  if (/muscle|tendon|aponeuros|galea/.test(n)) return 'muscles';
+  if (/bone|skull|crani|mandib|maxill|tooth|teeth|incisor|canine|molar|vertebra|atlas|axis|hyoid|sphenoid|ethmoid|vomer|palatine|zygomat|nasal|lacrimal|occipital|parietal|temporal|frontal/.test(n)) return 'skull';
+  return null;
+}
+async function loadModel(fileName, data) {
+  const ext = fileName.split('.').pop().toLowerCase(), out = [];
+  if (ext === 'obj') new OBJLoader().parse(typeof data === 'string' ? data : new TextDecoder().decode(data)).traverse(o => o.isMesh && out.push(o));
+  else if (ext === 'stl') out.push(new THREE.Mesh(new STLLoader().parse(data)));
+  else if (ext === 'glb' || ext === 'gltf') {
+    const gltf = await new Promise((res, rej) => new GLTFLoader().parse(data, '', res, rej));
+    gltf.scene.updateMatrixWorld(true); gltf.scene.traverse(o => o.isMesh && out.push(o));
+  }
+  return out.map(m => { const g = m.geometry.clone(); m.updateMatrixWorld?.(); if (m.matrixWorld) g.applyMatrix4(m.matrixWorld); return { name: m.name, geo: g }; });
+}
+async function addImported(fileName, data, layerHint, nameHint) {
+  const stem = fileName.replace(/\.[^.]+$/, '').toUpperCase();
+  for (const { name, geo } of await loadModel(fileName, data)) {
+    const label = nameHint || partNames.get(stem) || name || stem;
+    const layer = layerHint || (S.importLayer !== 'auto' ? S.importLayer : classify(label) || 'skull');
+    ['color', 'uv'].forEach(a => geo.deleteAttribute(a));
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(tinted(geo, undefined, false), IMP_MAT[layer]); mesh.name = label;
+    imp[layer].add(mesh);
+  }
+}
+async function importFiles(fileList) {
+  const files = [...fileList];
+  try {
+    for (const f of files.filter(f => /\.txt$/i.test(f.name))) parsePartsList(await f.text());
+    const models = files.filter(f => /\.(obj|stl|glb|gltf)$/i.test(f.name));
+    if (!models.length) { hint(partNames.size ? `Loaded ${partNames.size} part names` : 'No model files found'); return; }
+    hint(`Loading ${models.length} model file(s)…`, 0);
+    for (const f of models) await addImported(f.name, /\.obj$/i.test(f.name) ? await f.text() : await f.arrayBuffer());
+    fitImports(!fitMatrix);
+    S.useImported = true; applySetting('layers'); syncUI(); saveSettings();
+    hint(`Loaded ${models.length} model file(s)`);
+  } catch (e) { console.error(e); hint('Could not load those files: ' + e.message, 5000); }
+}
+async function loadManifest() {   // optional, for hosted deployments
+  if (!CONFIG.manifestUrl) return;
+  try {
+    const res = await fetch(CONFIG.manifestUrl); if (!res.ok) return;
+    const man = await res.json(), base = CONFIG.manifestUrl.replace(/[^/]*$/, '');
+    if (man.upAxis) S.importUp = man.upAxis; if ('flip' in man) S.importFlip = !!man.flip;
+    for (const p of man.parts || []) {
+      const r = await fetch(base + p.file); if (!r.ok) continue;
+      await addImported(p.file, /\.obj$/i.test(p.file) ? await r.text() : await r.arrayBuffer(), p.layer, p.name);
+    }
+    fitImports(true); applySetting('layers'); syncUI();
+  } catch (e) { /* no manifest — fine */ }
+}
+/** Compute (or recompute) the transform that maps source models onto the built-in skull. */
+function fitImports(recompute) {
+  const R = new THREE.Matrix4();
+  if (S.importUp === 'z') R.makeRotationX(-Math.PI / 2);
+  if (S.importFlip) R.premultiply(new THREE.Matrix4().makeRotationY(Math.PI));
+  if (recompute || !fitMatrix) {
+    const ref = ['skull', 'brain', 'muscles'].find(l => imp[l].children.length); if (!ref) return;
+    const src = new THREE.Box3(), dst = new THREE.Box3();
+    imp[ref].children.forEach(m => { m.geometry.computeBoundingBox(); src.union(m.geometry.boundingBox.clone().applyMatrix4(R)); });
+    const tg = useRealHead() ? real[ref] : proc[ref]; tg.updateMatrix();
+    tg.children.forEach(m => { if (!m.userData.fitIgnore) { m.geometry.computeBoundingBox(); dst.union(m.geometry.boundingBox.clone().applyMatrix4(tg.matrix)); } });
+    const ss = src.getSize(new V3()), ds = dst.getSize(new V3()), sc = ds.x / (ss.x || 1);
+    const sc3 = src.getCenter(new V3()), dc = dst.getCenter(new V3());
+    const T = new V3(dc.x - sc3.x * sc, dst.max.y - src.max.y * sc, dc.z - sc3.z * sc);   // centre X/Z, align the top
+    fitMatrix = new THREE.Matrix4().makeTranslation(T.x, T.y, T.z).multiply(new THREE.Matrix4().makeScale(sc, sc, sc)).multiply(R);
+  }
+  importRoot.matrix.copy(fitMatrix); importRoot.matrixWorldNeedsUpdate = true;
+  updateImportStatus();
+}
+function clearImports() {
+  for (const l in imp) { imp[l].children.forEach(m => m.geometry.dispose()); imp[l].clear(); }
+  fitMatrix = null; applySetting('layers'); updateImportStatus();
+}
+function updateImportStatus() {
+  const c = Object.fromEntries(Object.keys(imp).map(l => [l, imp[l].children.length])), total = c.skull + c.brain + c.muscles;
+  $('#impStatus').textContent = total ? `${total} part(s) loaded — skull ${c.skull}, brain ${c.brain}, muscles ${c.muscles}.` : 'No models imported.';
+}
+
+/* =====================================================================
+   APPLY SETTINGS → scene
+   ===================================================================== */
+const cutPlane = new THREE.Plane();
+function applySetting(key) {
+  const k = key.split('.')[0];
+  if (k === 'style') { U.uStyle.value = STYLE_ID[S.style]; allMaterials.forEach(styleMaterial); }
+  if (k === 'opacity') U.uOpacity.value = S.opacity;
+  if (k === 'brightness') U.uBrightness.value = S.brightness;
+  if (k === 'videoDim') video.style.filter = `brightness(${1 - S.videoDim}) saturate(${1 - S.videoDim * 0.7})`;
+  if (k === 'mirror') stage.classList.toggle('mirror', S.mirror);
+  if (k === 'fit') layout();
+  if (['size', 'width', 'height', 'depth', 'offX', 'offY', 'offZ'].includes(k)) {
+    headFit.scale.set(S.size * S.width, S.size * S.height, S.size * S.depth);
+    headFit.position.set(S.offX, S.offY, S.offZ);
+  }
+  if (k === 'cutMode') headMaterials.forEach(m => { m.clippingPlanes = S.cutMode === 'full' ? null : [cutPlane]; m.needsUpdate = true; });
+  if (k === 'layers' || k === 'useImported' || k === 'mode' || k === 'anatomy') {
+    const useReal = useRealHead();
+    for (const l in proc) {
+      const has = S.useImported && imp[l].children.length > 0;
+      real[l].visible = useReal && S.layers[l] && !has;
+      proc[l].visible = S.layers[l] && !has && !useReal;
+      imp[l].visible = S.layers[l] && S.useImported;
+    }
+  }
+  if (k === 'importUp' || k === 'importFlip') fitImports(true);
+  if (k === 'lens' && S.lens) hint(S.mode === 'head' ? 'Lens on — point your index finger at your face' : 'Lens works in Head + hand mode');
+  if (k === 'mode') hint(S.mode === 'hand' ? 'Hand bones only — show one or both hands' : 'Head + hand mode');
+}
+function applyAll() { ['style', 'opacity', 'brightness', 'videoDim', 'mirror', 'fit', 'size', 'cutMode', 'layers'].forEach(applySetting); }
+
+function updateCutPlane() {
+  if (S.cutMode === 'full') return;
+  const up = new V3(0, 1, 0).applyQuaternion(headRoot.quaternion);
+  const p = new V3(0, S.cutHeight, 0).applyMatrix4(headRoot.matrixWorld);
+  cutPlane.setFromNormalAndCoplanarPoint(S.cutMode === 'top' ? up : up.negate(), p);
+}
+
+/* =====================================================================
+   §10 MAIN LOOP & STARTUP
+   ===================================================================== */
+buildSkull(proc.skull); buildBrain(proc.brain); buildMuscles(proc.muscles);
+for (const l in proc) { proc[l].position.copy(PROC_OFFSET); proc[l].scale.setScalar(PROC_SCALE); }
+$('#packStatus').textContent = packGeos.length
+  ? `${PACK.parts.length} BodyParts3D parts loaded (head, brain, neck muscles, eyes, both hands).`
+  : 'Real anatomy pack not found: keep x-ray-anatomy-pack.js in the same folder as this page. Using simplified models.';
+if (!packGeos.length) $$('.seg[data-key=anatomy] button[data-val=real], .seg[data-key=handModel] button[data-val=real]').forEach(b => b.disabled = true);
+
+let lastT = performance.now(), fpsAcc = 0, fpsN = 0, fps = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
+  fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; }
+  U.uTime.value = now / 1000;
+
+  if (demo) updateDemo(now); else detect(now);
+
+  // Exponential smoothing that is frame-rate independent
+  const k = 1 - Math.pow(S.smoothing, dt * 60);
+  const headVisible = S.mode === 'head' && now - face.seen < 500;
+  headRoot.visible = headVisible;
+  if (headVisible) {
+    if (face.fresh) { face.pos.copy(face.tPos); face.quat.copy(face.tQuat); face.fresh = false; }
+    else { face.pos.lerp(face.tPos, k); face.quat.slerp(face.tQuat, k); }
+    headRoot.position.copy(face.pos); headRoot.quaternion.copy(face.quat);
+  }
+  for (const rig of hands) {
+    rig.group.visible = S.layers.hand && now - rig.seen < 400;
+    if (rig.group.visible) rig.update(k);
+  }
+  scene.updateMatrixWorld();
+  updateCutPlane(); updateLens();
+  renderer.render(scene, camera);
+  updateLabels(headVisible); drawOverlay();
+
+  if (tracking || demo) {
+    const nh = hands.filter(h => h.group.visible).length;
+    setStatus(`${demo ? 'Demo' : 'Live'} · ${fps} fps · ${S.mode === 'head' ? (headVisible ? 'face ✓' : 'no face') + ' · ' : ''}${nh} hand${nh === 1 ? '' : 's'}`, demo ? 'warn' : 'ok');
+  }
+}
+
+function startDemo(reason) {
+  demo = true; tracking = false; document.body.classList.add('demo');
+  $('#start').classList.add('gone'); layout();
+  if (reason) hint(reason, 6000);
+}
+
+$('#startCam').onclick = async () => {
+  $('#xrErr').textContent = ''; $('#startCam').disabled = true; $('#startCam').textContent = 'Starting…';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser or page cannot use the camera (needs HTTPS or a local file in Chrome/Edge).');
+    await startCamera();
+    await initTracking();
+    tracking = true; demo = false; document.body.classList.remove('demo');
+    $('#start').classList.add('gone');
+    hint('Look at the camera — raise a hand to see its bones');
+  } catch (e) {
+    console.error(e);
+    const msg = e.name === 'NotAllowedError' ? 'Camera permission was denied.' : (e.message || String(e));
+    $('#xrErr').textContent = msg + ' You can still try the demo.';
+    $('#startCam').disabled = false; $('#startCam').textContent = 'Try camera again';
+    setStatus('Not tracking', 'warn');
+  }
+};
+$('#startDemo').onclick = () => startDemo('Demo mode — synthetic head and hand, no camera');
+
+// Kiosk shortcuts: x-ray-mirror.html#hand (hand-bones version), #demo (attract loop), #hand-demo
+if (/hand/.test(location.hash)) S.mode = 'hand';
+bindUI(); applyAll(); syncUI(); layout();
+if (/demo/.test(location.hash)) startDemo();
+togglePanel(innerWidth >= 700);
+loadManifest();
+requestAnimationFrame(frame);
+window.xray = { S, CONFIG, scene, camera, renderer, proc, imp, hands, startDemo };   // handy for console tinkering
+</script>
+</body>
+</html>
