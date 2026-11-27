@@ -1,0 +1,2 @@
+MediaPipe Tasks Vision (vendor/mediapipe) and the tracking models (models/*.task) are by Google, Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+The bundled .task files were taken from the npm package @beautinique/frontend-tryon-assets 1.0.2; the app downloads Google's official copies first and only uses these if that fails.
